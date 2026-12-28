@@ -41,6 +41,12 @@ set(NILCOMPILER_CORE_SOURCES
     # Binary Hivemind source shares the Ny/Matrix checker and generator.
     src/hive_binary.cpp
     src/hive_codec.cpp
+    src/matrix_submission.cpp
+    src/submission_profile.cpp
+    src/submission_request.cpp
+    src/submission_session.cpp
+    src/submission_session_compile.cpp
+    src/submission_session_cli.cpp
     src/codegen.cpp
     src/vm.cpp
     src/live_program.cpp
@@ -334,6 +340,11 @@ if(NILCOMPILER_POSTGRESQL_INCLUDE_DIR)
 endif()
 
 add_executable(nilcompiler src/main.cpp)
+if(MSVC)
+    # The Web Matrix fixtures overflow the default Windows thread reserve
+    # during compilation. Reserve address space only for the compiler.
+    target_link_options(nilcompiler PRIVATE "/STACK:8388608")
+endif()
 if(APPLE)
     target_sources(nilcompiler PRIVATE src/compiler_module_fingerprint_darwin.cpp)
     set_source_files_properties(src/compiler_module_fingerprint_darwin.cpp PROPERTIES

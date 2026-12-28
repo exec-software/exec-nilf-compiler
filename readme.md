@@ -8,7 +8,17 @@ The compiler source package includes the [Unicode data notice](third_party/unico
 for its generated text tables and the [QR Code generator license](third_party/qrcodegen/LICENSE)
 for builds that link the optional QR encoder.
 
+Use `nilcompiler --matrix-shell` for an interactive Matrix session.
+The compiler can also check or evaluate one bounded submission from a
+file or standard input.
+
+```sh
+printf '40 plus 2\n' | nilcompiler --evaluate-submission -
+```
+
 ## Component references
+
+- [Hosted Matrix submissions and sessions](docs/design/NIL-0206-matrix-sessions.md)
 
 - [Engineering notes](notebook/README.md)
 - [Inspectable executable context](docs/advanced/executable-context.md)

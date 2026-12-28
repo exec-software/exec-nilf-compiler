@@ -1,13 +1,24 @@
 # NIL-0034: A vector field whose element is not a scalar, on the native route
 
-- **Status:** Proposed; nothing shipped. The interpreted route already runs
-  the programs below unchanged, so this is a backend capability rather than a
-  language change.
+- **Status** The original populated text and record field cases now pass on
+  Linux x86-64. The measurements below describe the December 22 baseline.
 - **Scope:** LLVM backend native struct layout, `nil.std.collections.vec`
 - **Date:** 2026-12-22
 - **Found by:** building `framework/nilcheck` in Ny and Matrix
 
-## The gap
+## Current decision and verification
+
+Keep the ordinary `vec<T>` layout and the existing collection API. Retain a
+[regression with both fields](https://github.com/exec-software/exec-nilf/blob/master/tests/language/vector-fields.ny) in the
+route suite. It checks both lengths, the stored string and both fields of the
+stored record. A length-only assertion could miss an element access failure.
+This fixture establishes the supported example. It makes no guarantee about
+a C ABI, arbitrary recursive elements or all of `nilcheck`.
+
+From the NIL Framework checkout, run `ctest --test-dir <build> -R '^ny[.]routes[.]vector-fields$' --output-on-failure`
+with LLVM enabled for text and binary NIL, both bundles, JIT and native output.
+
+## Original observations
 
 A `vec<T>` **struct field** does not lower through the LLVM backend unless `T`
 is a scalar. First met with `T` a struct, which is how this record was
@@ -95,8 +106,10 @@ reports findings is the main data path.
 It is also not a restriction a program can work around locally. The
 workarounds available are:
 
-- Flatten the struct into parallel `vec`s of scalars. The program must then
-  validate that the columns agree because the compiler can no longer check it.
+- Flatten the struct into parallel `vec`s of scalars. This is what the Lambda
+  lattice does, for a different reason, and it is a real cost: the compiler
+  stops checking that the columns agree. `check`-style validation then has to
+  be written by hand.
 - Flatten the records into one delimited `text`. Only correct when no field can
   contain the delimiter -- fine for a list of rule identifiers, wrong for a
   list of file paths.
@@ -107,9 +120,12 @@ workarounds available are:
 
 Three of those four change the program's design to suit the backend.
 
-A fifth option is to pass a `vec<text>` column alongside a document.
-The native backend accepts that column as a parameter even though it
-rejects the same column as a field of the document struct.
+Lambda now carries a fifth, forced by the `vec<text>` row above: identity is
+kept **outside** the document struct and passed alongside it, because a
+`vec<text>` column cannot be a field while a `vec<text>` parameter can. That is
+recorded in another repository -- exec-lambda, as
+`docs/adr/0007-identity-travels-beside-the-lattice.md` -- and it is a backend
+limitation wearing the costume of an architectural decision.
 
 ## What is already supported
 
@@ -144,7 +160,7 @@ No syntax changes, and nothing to decide about keyword reuse: the declarations
 above already compile and already run on the primary route. This is a backend
 capability, so it does not need a language level under NIL-0030.
 
-## Status of the thing that found it
+## Original nilcheck observation
 
 `framework/nilcheck` builds and runs interpreted, which is the primary route,
 and its native build stops here. It is not worked around in that tool: the

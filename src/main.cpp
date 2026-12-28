@@ -32,6 +32,8 @@
 #include "matrix_parser.hpp"
 #include "hive_binary.hpp"
 #include "hive_inline.hpp"
+#include "matrix_submission.hpp"
+#include "submission_session_cli.hpp"
 #include "parser.hpp"
 #include "type_checker.hpp"
 #include "test_harness.hpp"
@@ -395,6 +397,11 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  nilcompiler --list-analysis-rules  List built-in analyzer rules as JSON\n"
       << "  nilcompiler --test-list [options] <source> [...]\n"
       << "              Discover checked tests as JSON without executing user code\n"
+      << "  nilcompiler --check-submission <path|->  Check a pure Matrix submission; no execution\n"
+      << "  nilcompiler --check-submission-request <path|->  Check a NILData submission request\n"
+      << "  nilcompiler --evaluate-submission <path|->  Evaluate a bounded pure Matrix submission\n"
+      << "  nilcompiler --evaluate-submission-request <path|->  Evaluate a NILData submission request\n"
+      << "  nilcompiler --matrix-shell  Start a bounded pure Matrix session\n"
       << "  nilcompiler --to-nildata <input.json>\n"
       << "  nilcompiler --to-json <input.nildata>\n"
       << "  nilcompiler --import-nydata <legacy.nydata>\n"
@@ -743,6 +750,28 @@ static bool validate_bundle_entry(const ny::nil_module &module) {
 }
 
 static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) {
+  // Submission commands use their own admission and bounded evaluation paths.
+  // They never enter ordinary import discovery, output handling or JIT.
+  for (int i = 1; i < argc; ++i) {
+    const std::string option = argv[i];
+    if (option == "--") break;
+    const bool shell = option == "--matrix-shell";
+    const bool evaluate = option == "--evaluate-submission" ||
+                          option == "--evaluate-submission-request";
+    if (!shell && !evaluate && option != "--check-submission" &&
+        option != "--check-submission-request") continue;
+    if (argc != (shell ? 2 : 3) || i != 1 || analysis) {
+      std::cerr << "Error: use nilcompiler " << option
+                << (shell ? "" : " <path|->") << " alone\n";
+      return 1;
+    }
+    if (shell) return matrix::run_matrix_shell_cli();
+    if (evaluate)
+      return matrix::run_submission_evaluate_cli(
+          option == "--evaluate-submission-request", argv[2]);
+    return matrix::run_submission_check_cli(
+        option == "--check-submission-request", argv[2]);
+  }
   // Inspection is a separate, read-only command. Do not partially process a
   // compilation or accept extra output/execute options around its input.
   for (int i = 1; i < argc; ++i) {

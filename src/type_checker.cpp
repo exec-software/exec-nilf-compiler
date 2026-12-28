@@ -1049,7 +1049,12 @@ type_info type_checker::resolve_type(const std::string &name) {
      * base_info.name.c_str()); */
     /* fflush(stderr); */
 
-    // Resolve args - use 'any' fallback if arg resolution returns error type
+    // Resolve each argument once. Built-in containers such as array do not
+    // create a cached nominal instantiation; resolving their arguments again
+    // below doubles the recursive work at every level of a nested type.
+    std::vector<std::string> resolved_args;
+    resolved_args.reserve(parts.type_args.size());
+    // Use 'any' in the display name if argument resolution returns an error.
     std::string resolved_name = base_info.name + "<";
     for (size_t i = 0; i < parts.type_args.size(); ++i) {
       if (i > 0)
@@ -1059,6 +1064,7 @@ type_info type_checker::resolve_type(const std::string &name) {
       // arg[" << i << "]='" << parts.type_args[i] << "'\n";
       /* fflush(stderr); */
       type_info arg_info = resolve_type(parts.type_args[i]);
+      resolved_args.push_back(arg_info.name);
       // CASCADING ERROR FIX: If the resolved arg is an error/unknown type
       // marker, substitute 'any' to prevent the error from infecting the entire
       // module. Error markers start with '<' (e.g. "<error>", "<unknown>")
@@ -1135,11 +1141,7 @@ type_info type_checker::resolve_type(const std::string &name) {
       }
 
       if (!base_for_instantiation.empty()) {
-        std::vector<std::string> args;
-        for (const auto &arg : parts.type_args) {
-          args.push_back(resolve_type(arg).name);
-        }
-        instantiate_generic_node(base_for_instantiation, resolved_name, args);
+        instantiate_generic_node(base_for_instantiation, resolved_name, resolved_args);
       }
     }
     return {resolved_name, true};
@@ -4600,6 +4602,7 @@ type_checker::module_function_reference(const ast_member_access_expr &member) co
 }
 
 void type_checker::visit(ast_member_access_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   e.resolved_module_function.reset();
   if (auto reference = module_function_reference(e)) {
     reference->accept(*this);
@@ -4733,6 +4736,7 @@ void type_checker::visit(ast_member_access_expr &e) {
 }
 
 void type_checker::visit(ast_struct_literal_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   if (e.tuple_literal) {
     const auto before = diagnostics_.size();
     std::string type = "tuple<";
@@ -7681,6 +7685,7 @@ void type_checker::visit(ast_call_expr &e) {
 }
 
 void type_checker::visit(ast_binary_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   if (e.left)
     e.left->accept(*this);
   type_info left_type = last_expr_type_.value_or(type_unknown);
@@ -7821,6 +7826,7 @@ void type_checker::visit(ast_binary_expr &e) {
 }
 
 void type_checker::visit(ast_cast_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   e.checked_identity = false;
   e.checked_any_cast = false;
   if (e.operand)
@@ -7962,6 +7968,7 @@ bool type_checker::check_binding_reference_argument(ast_ref_expr &argument,
 }
 
 void type_checker::visit(ast_unary_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   if (e.operand)
     e.operand->accept(*this);
 
@@ -8291,6 +8298,7 @@ void type_checker::visit(ast_assignment_expr &e) {
 }
 
 void type_checker::visit(ast_identifier_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   capture_completion(e);
   e.resolved_global_name.reset();
   e.resolved_function_name.reset();
@@ -8640,11 +8648,13 @@ void type_checker::visit(ast_identifier_expr &e) {
 }
 
 void type_checker::visit(ast_string_literal &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   last_expr_type_ = type_string;
   e.inferred_type = last_expr_type_->name;
 }
 
 void type_checker::visit(ast_number_literal &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   if (is_floating_literal_spelling(e.value)) {
     last_expr_type_ = type_f64;
   } else {
@@ -8661,6 +8671,7 @@ void type_checker::visit(ast_number_literal &e) {
 }
 
 void type_checker::visit(ast_char_literal &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   last_expr_type_ = resolve_type("u8");
   e.inferred_type = last_expr_type_->name;
 }
@@ -9064,6 +9075,7 @@ void type_checker::visit(ast_query_expr &e) {
 }
 
 void type_checker::visit(ast_array_literal_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   if (e.inferred_type) {
     const auto context_type = resolve_type(*e.inferred_type);
     const auto context = parse_generic_type_string(context_type.name);
@@ -9146,6 +9158,7 @@ void type_checker::visit(ast_array_literal_expr &e) {
 }
 
 void type_checker::visit(ast_index_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   e.object->accept(*this);
   type_info obj_type = last_expr_type_.value_or(type_unknown);
 
@@ -11011,6 +11024,7 @@ void type_checker::visit(ast_hotreload_expr &e) {
 }
 
 void type_checker::visit(ast_if_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   // Conditions and both value arms are checked, even when the condition is a
   // constant. A dead arm cannot silently turn an unrelated value into zero.
   if (e.condition) {
@@ -11179,6 +11193,7 @@ void type_checker::validate_scalar_text_calls() {
 }
 
 void type_checker::visit(ast_interpolated_string_expr &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   for (const auto &part : e.parts) {
     if (!part.is_literal && part.expression) {
       part.expression->accept(*this);
@@ -11201,6 +11216,7 @@ void type_checker::visit(ast_interpolated_string_expr &e) {
 }
 
 void type_checker::visit(ast_boolean_literal &e) {
+  diagnostic_source_scope source_scope(diagnostic_source_file_, e.source_file);
   last_expr_type_ = type_bool;
   e.inferred_type = "bool";
 }
