@@ -468,6 +468,8 @@ native_array_kind_for_element(const nil_module &mod, const std::string &type,
     return NYRT_ARRAY_I32;
   if (normalized == "i64")
     return NYRT_ARRAY_I64;
+  if (normalized == "u64")
+    return NYRT_ARRAY_U64;
   if (normalized == "bool")
     return NYRT_ARRAY_BOOL;
   if (normalized == "u8")
@@ -2854,6 +2856,21 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     native_struct_layouts.emplace(&definition, std::move(layout));
   }
 
+  auto standard_result_matches = [&](const std::string &type, const std::string &payload) {
+    const auto expected = "nil::std::core::Result<" + payload + ",text>";
+    const auto *schema = find_nil_enum_definition(mod, type);
+    if (ui::abi_type(type) != expected || !schema ||
+        ui::abi_type(schema->name) != expected || schema->variants.size() != 2)
+      return false;
+    bool ok = false, error = false;
+    for (const auto &variant : schema->variants) {
+      const auto field = ui::abi_type(variant.associated_type);
+      if (variant.name == "Ok" && field == payload) ok = true;
+      if (variant.name == "Error" && field == "text") error = true;
+    }
+    return ok && error;
+  };
+
   // The C ABI returns independent slots. Resolve the record fields by name,
   // so the standard library can reorder them without changing that ABI.
   auto emit_record_result = [&](const NativeStructLayout &layout,
@@ -3234,7 +3251,10 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         const bool pointer_payload = contract.payload == "text" || contract.payload == "array<u8>";
         const std::string expected_return = result ? "nil::std::core::Result<" + contract.payload + ",text>" :
             option ? "nil::std::core::Option<" + contract.payload + ">" : contract.payload;
-        bool valid = fn.params.size() == contract.parameters.size() &&
+        const bool terminal = dispatch_provider.rfind("terminal.", 0) == 0;
+        bool valid = (!terminal || (!impl_->freestanding_entry && fn.generic_params.empty() &&
+                                    standard_result_matches(fn.return_type, contract.payload))) &&
+            fn.params.size() == contract.parameters.size() &&
             impl_->current_function->arg_size() == contract.parameters.size() &&
             ui::abi_type(fn.return_type) == expected_return;
         for (std::size_t index = 0; valid && index < contract.parameters.size(); ++index) {
@@ -3872,16 +3892,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         const bool timed = !foreground && fn.params.size() == 3;
         const std::string payload = foreground ? "i64" : "nil::std::system::process::process_result";
         const std::string result_type = "nil::std::core::Result<" + payload + ",text>";
-        const auto *schema = find_nil_enum_definition(mod, fn.return_type);
-        bool ok = false, error = false;
-        if (schema && ui::abi_type(schema->name) == result_type && schema->variants.size() == 2) {
-          for (const auto &variant : schema->variants) {
-            const auto type = ui::abi_type(variant.associated_type);
-            if (variant.name == "Ok" && type == payload) ok = true;
-            if (variant.name == "Error" && type == "text") error = true;
-          }
-        }
-        if (!ok || !error || ui::abi_type(fn.return_type) != result_type ||
+        if (!standard_result_matches(fn.return_type, payload) ||
             !fn.generic_params.empty() || (!timed && fn.params.size() != 2) ||
             ui::abi_type(nil_parameter_type(fn.params[0])) != "text" ||
             ui::abi_type(nil_parameter_type(fn.params[1])) != "array<text>" ||
@@ -3948,69 +3959,166 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         }
         annotation_handled = true;
       } else if (dispatch_name == "@intrinsic" &&
-                 dispatch_provider == "file.read_rooted_snapshot") {
-        const auto result_arguments =
-            native_generic_arguments(fn.return_type, "result");
-        const auto *definition = result_arguments && result_arguments->size() == 2
-            ? find_native_aggregate_definition(mod, (*result_arguments)[0])
-            : nullptr;
-        const auto layout_it = definition ? native_struct_layouts.find(definition)
-                                          : native_struct_layouts.end();
-        bool valid_schema = definition && definition->fields.size() == 3 &&
-            compact_nil_type(definition->name) == "nil::std::io::FileSnapshot" &&
-            layout_it != native_struct_layouts.end() &&
-            layout_it->second.hidden_fields == 0;
-        const std::pair<const char *, const char *> required_fields[] = {
-            {"content", "array<u8>"}, {"modified_ms", "i64"}, {"sha256", "text"}};
-        if (valid_schema) {
-          for (const auto &[name, type] : required_fields) {
-            const auto field = layout_it->second.field_indices.find(name);
-            if (field == layout_it->second.field_indices.end()) {
-              valid_schema = false;
-              break;
+                 (dispatch_provider == "file.list_rooted_directory" ||
+                  dispatch_provider == "file.list_verified_rooted_directory" ||
+                  dispatch_provider == "file.replace_rooted_snapshot" ||
+                  dispatch_provider == "file.replace_verified_rooted_snapshot")) {
+        const bool listing = dispatch_provider == "file.list_rooted_directory" ||
+                             dispatch_provider == "file.list_verified_rooted_directory";
+        const bool verified = dispatch_provider == "file.list_verified_rooted_directory" ||
+                              dispatch_provider == "file.replace_verified_rooted_snapshot";
+        const std::string entry = "nil::std::io::RootedDirectoryEntry";
+        const std::string payload = listing ? "array<" + entry + ">" : "text";
+        const std::size_t arity = (listing ? 3 : 5) + (verified ? 1 : 0);
+        auto *fn_ir = impl_->current_function;
+        bool valid = !impl_->freestanding_entry && fn.generic_params.empty() &&
+            fn.params.size() == arity && fn_ir->arg_size() == arity &&
+            fn_ir->getReturnType()->isIntegerTy(64) &&
+            standard_result_matches(fn.return_type, payload);
+        for (std::size_t i = 0; valid && i < arity; ++i) {
+          const bool limit = i + 1 == arity;
+          const bool bytes = !listing && i + 2 == arity;
+          auto *type = fn_ir->getArg(i)->getType();
+          valid = ui::abi_type(nil_parameter_type(fn.params[i])) ==
+                      (limit ? "i64" : bytes ? "array<u8>" : "text") &&
+                  (limit ? type->isIntegerTy(64) : type->isPointerTy());
+        }
+        std::vector<unsigned> slots;
+        if (valid && listing) {
+          const auto *definition = find_native_record_array_definition(mod, entry);
+          const auto layout = native_struct_layouts.find(definition);
+          const auto &target = impl_->module->getDataLayout();
+          valid = definition && compact_nil_type(definition->name) == entry &&
+                  definition->fields.size() == 4 && layout != native_struct_layouts.end() &&
+                  !layout->second.hidden_fields && target.getPointerSize() == 8;
+          // The runtime builds the entire array before returning. Supply the
+          // named word positions, including for a reordered standard record.
+          if (valid) {
+            const auto &record = layout->second;
+            const auto *storage = target.getStructLayout(record.llvm_type);
+            for (const auto *name : {"name", "kind", "size", "modified_ms"}) {
+              const auto field = record.field_indices.find(name);
+              const bool text = slots.size() < 2;
+              if (field == record.field_indices.end() ||
+                  ui::abi_type(record.field_nil_types[field->second]) != (text ? "text" : "i64") ||
+                  storage->getElementOffset(field->second) != 8 * field->second) {
+                valid = false;
+                break;
+              }
+              slots.push_back(field->second);
             }
-            const auto &actual_type = layout_it->second.field_nil_types[field->second];
-            valid_schema = valid_schema &&
-                (std::string(type) == "text"
-                     ? native_handle_kind_for_nil_type(mod, actual_type) == native_handle_kind::text
-                     : normalize_nil_type(actual_type) == type);
           }
         }
-        if (!valid_schema || fn.params.size() != 3 ||
-            native_handle_kind_for_nil_type(mod, nil_parameter_type(fn.params[0])) !=
-                native_handle_kind::text ||
-            native_handle_kind_for_nil_type(mod, nil_parameter_type(fn.params[1])) !=
-                native_handle_kind::text ||
-            normalize_nil_type(nil_parameter_type(fn.params[2])) != "i64" ||
-            native_handle_kind_for_nil_type(mod, (*result_arguments)[1]) !=
-                native_handle_kind::text ||
-            impl_->current_function->arg_size() != 3 ||
-            !impl_->current_function->getReturnType()->isIntegerTy(64)) {
-          std::cerr << "[NativeCodegen] file.read_rooted_snapshot requires "
-                       "(text,text,i64) -> Result<FileSnapshot,text> with the "
-                       "exact content/modified_ms/sha256 field schema\n";
+        if (!valid) {
+          std::cerr << "[NativeCodegen] " << dispatch_provider << " requires (text,"
+                    << (verified ? "text," : "")
+                    << (listing ? "text,i64) -> Result<array<RootedDirectoryEntry>,text> "
+                                  "with the exact hosted record schema"
+                                : "text,text,array<u8>,i64) -> Result<text,text>") << "\n";
           return false;
         }
-        auto *pointer_type = llvm::PointerType::getUnqual(ctx);
-        auto *word_type = llvm::Type::getInt64Ty(ctx);
-        auto *bytes_out = impl_->builder->CreateAlloca(pointer_type);
-        auto *modified_out = impl_->builder->CreateAlloca(word_type);
-        auto *digest_out = impl_->builder->CreateAlloca(pointer_type);
-        auto *error_out = impl_->builder->CreateAlloca(pointer_type);
-        auto *runtime_type = llvm::FunctionType::get(
-            llvm::Type::getInt32Ty(ctx),
-            {pointer_type, pointer_type, word_type, pointer_type, pointer_type,
-             pointer_type, pointer_type}, false);
+
+        auto *pointer = llvm::PointerType::getUnqual(ctx);
+        auto *flag = llvm::Type::getInt32Ty(ctx);
+        auto *result_out = impl_->builder->CreateAlloca(pointer);
+        auto *error_out = impl_->builder->CreateAlloca(pointer);
+        std::vector<llvm::Value *> args{llvm::ConstantInt::get(flag, verified), fn_ir->getArg(0)};
+        if (!verified) args.push_back(llvm::ConstantPointerNull::get(pointer));
+        for (std::size_t i = 1; i < arity; ++i) args.push_back(fn_ir->getArg(i));
+        for (auto slot : slots) args.push_back(llvm::ConstantInt::get(flag, slot));
+        args.insert(args.end(), {result_out, error_out});
+        std::vector<llvm::Type *> types;
+        for (auto *arg : args) types.push_back(arg->getType());
+        auto *type = llvm::FunctionType::get(flag, types, false);
         auto runtime = impl_->module->getOrInsertFunction(
-            "nyrt_read_rooted_snapshot", runtime_type);
-        auto *status = impl_->builder->CreateCall(runtime_type, runtime.getCallee(),
-            {impl_->current_function->getArg(0), impl_->current_function->getArg(1),
-             impl_->current_function->getArg(2), bytes_out, modified_out,
-             digest_out, error_out});
-        if (!emit_record_result(layout_it->second, fn.return_type, status, error_out,
-                                {{"content", bytes_out}, {"modified_ms", modified_out},
-                                 {"sha256", digest_out}}))
+            listing ? "nyrt_list_rooted_directory_v1" : "nyrt_replace_rooted_snapshot", type);
+        auto *status = impl_->builder->CreateCall(type, runtime.getCallee(), args);
+        auto *success = llvm::BasicBlock::Create(ctx, "workspace.success", fn_ir);
+        auto *failure = llvm::BasicBlock::Create(ctx, "workspace.failure", fn_ir);
+        impl_->builder->CreateCondBr(impl_->builder->CreateIsNotNull(status), success, failure);
+        impl_->builder->SetInsertPoint(failure);
+        auto *failed = emit_single_payload_variant("Result::Error",
+            impl_->builder->CreateLoad(pointer, error_out), fn.return_type, "text");
+        if (!failed) return false;
+        impl_->builder->CreateRet(failed);
+        impl_->builder->SetInsertPoint(success);
+        auto *ok = emit_single_payload_variant("Result::Ok",
+            impl_->builder->CreateLoad(pointer, result_out), fn.return_type, payload);
+        if (!ok) return false;
+        impl_->builder->CreateRet(ok);
+        annotation_handled = true;
+      } else if (dispatch_name == "@intrinsic" &&
+                 (dispatch_provider == "file.inspect_rooted_directory" ||
+                  dispatch_provider == "file.read_verified_rooted_snapshot" ||
+                  dispatch_provider == "file.read_rooted_snapshot")) {
+        const bool inspect = dispatch_provider == "file.inspect_rooted_directory";
+        const bool verified = dispatch_provider == "file.read_verified_rooted_snapshot";
+        const std::string payload = inspect ? "nil::std::io::RootedDirectory"
+                                            : "nil::std::io::FileSnapshot";
+        const auto *definition = find_native_aggregate_definition(mod, payload);
+        const auto layout = native_struct_layouts.find(definition);
+        const auto field_is = [&](const char *name, const char *type) {
+          const auto field = layout->second.field_indices.find(name);
+          return field != layout->second.field_indices.end() &&
+                 ui::abi_type(layout->second.field_nil_types[field->second]) == type;
+        };
+        const std::size_t arity = inspect ? 1 : verified ? 4 : 3;
+        bool valid = !impl_->freestanding_entry && fn.generic_params.empty() &&
+            fn.params.size() == arity && impl_->current_function->arg_size() == arity &&
+            impl_->current_function->getReturnType()->isIntegerTy(64) &&
+            standard_result_matches(fn.return_type, payload) &&
+            definition && ui::abi_type(definition->name) == payload &&
+            layout != native_struct_layouts.end() && !layout->second.hidden_fields &&
+            (inspect ? definition->fields.size() == 2 && field_is("path", "text") &&
+                           field_is("identity", "text")
+                     : definition->fields.size() == 3 && field_is("content", "array<u8>") &&
+                           field_is("modified_ms", "i64") && field_is("sha256", "text"));
+        for (std::size_t i = 0; valid && i < arity; ++i) {
+          const bool limit = !inspect && i + 1 == arity;
+          auto *arg = impl_->current_function->getArg(i);
+          valid = ui::abi_type(nil_parameter_type(fn.params[i])) == (limit ? "i64" : "text") &&
+                  (limit ? arg->getType()->isIntegerTy(64) : arg->getType()->isPointerTy());
+        }
+        if (!valid) {
+          std::cerr << "[NativeCodegen] " << dispatch_provider << " requires "
+                    << (inspect ? "(text) -> Result<RootedDirectory,text>"
+                                : verified ? "(text,text,text,i64) -> Result<FileSnapshot,text>"
+                                           : "(text,text,i64) -> Result<FileSnapshot,text>")
+                    << " with the exact hosted record schema\n";
           return false;
+        }
+        auto *pointer = llvm::PointerType::getUnqual(ctx);
+        auto *word = llvm::Type::getInt64Ty(ctx);
+        auto *error = impl_->builder->CreateAlloca(pointer);
+        auto *fn_ir = impl_->current_function;
+        if (inspect) {
+          auto *path = impl_->builder->CreateAlloca(pointer);
+          auto *identity = impl_->builder->CreateAlloca(pointer);
+          auto *type = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx),
+              {pointer, pointer, pointer, pointer}, false);
+          auto runtime = impl_->module->getOrInsertFunction("nyrt_inspect_rooted_directory_v1", type);
+          auto *status = impl_->builder->CreateCall(type, runtime.getCallee(),
+              {fn_ir->getArg(0), path, identity, error});
+          if (!emit_record_result(layout->second, fn.return_type, status, error,
+                                  {{"path", path}, {"identity", identity}}))
+            return false;
+        } else {
+          auto *bytes = impl_->builder->CreateAlloca(pointer);
+          auto *modified = impl_->builder->CreateAlloca(word);
+          auto *digest = impl_->builder->CreateAlloca(pointer);
+          std::vector<llvm::Value *> args;
+          for (auto &arg : fn_ir->args()) args.push_back(&arg);
+          args.insert(args.end(), {bytes, modified, digest, error});
+          std::vector<llvm::Type *> types;
+          for (auto *arg : args) types.push_back(arg->getType());
+          auto *type = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), types, false);
+          auto runtime = impl_->module->getOrInsertFunction(
+              verified ? "nyrt_read_verified_rooted_snapshot_v1" : "nyrt_read_rooted_snapshot", type);
+          auto *status = impl_->builder->CreateCall(type, runtime.getCallee(), args);
+          if (!emit_record_result(layout->second, fn.return_type, status, error,
+                                  {{"content", bytes}, {"modified_ms", modified}, {"sha256", digest}}))
+            return false;
+        }
         annotation_handled = true;
       } else if (ann.find("@intrinsic(\"file.read_regular_bytes\")") !=
                      std::string::npos ||
@@ -10243,6 +10351,10 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_buffer_get", &nyrt_buffer_get);
   expose_runtime_symbol("nyrt_buffer_set", &nyrt_buffer_set);
   expose_runtime_symbol("nyrt_read_regular_bytes", &nyrt_read_regular_bytes);
+  expose_runtime_symbol("nyrt_list_rooted_directory_v1", &nyrt_list_rooted_directory_v1);
+  expose_runtime_symbol("nyrt_replace_rooted_snapshot", &nyrt_replace_rooted_snapshot);
+  expose_runtime_symbol("nyrt_inspect_rooted_directory_v1", &nyrt_inspect_rooted_directory_v1);
+  expose_runtime_symbol("nyrt_read_verified_rooted_snapshot_v1", &nyrt_read_verified_rooted_snapshot_v1);
   expose_runtime_symbol("nyrt_read_rooted_snapshot", &nyrt_read_rooted_snapshot);
   expose_runtime_symbol("nyrt_write_bytes_atomic", &nyrt_write_bytes_atomic);
   expose_runtime_symbol("nyrt_io_v1", &nyrt_io_v1);

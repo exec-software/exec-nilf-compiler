@@ -1063,6 +1063,7 @@ VM::VM() : pc_(0) {}
 VM::~VM() noexcept { clearInvocationResources(); }
 
 void VM::clearInvocationResources() noexcept {
+  terminal_support::release_raw(this);
   // UI teardown detaches mounted views. Keep application locks until their
   // providers have finished closing, including when a paused VM is destroyed.
   ui_.clear();
@@ -2203,7 +2204,8 @@ void VM::executeInstruction(const Instruction &instr) {
       if (!floating || (expected == "f32" && !binary32_is_canonical(*floating))) reject();
       return;
     }
-    if (expected == "i32" || expected == "i64" || expected == "u8" || expected == "bool") {
+    if (expected == "i32" || expected == "i64" || expected == "u8" ||
+        expected == "u64" || expected == "bool") {
       const auto *integer = std::get_if<int64_t>(&value);
       if (!integer || (expected == "i32" && (*integer < INT32_MIN || *integer > INT32_MAX)) ||
           (expected == "u8" && (*integer < 0 || *integer > 255)) ||
@@ -2370,9 +2372,11 @@ void VM::executeInstruction(const Instruction &instr) {
         throw std::runtime_error(operation + ": expected a text value");
       return value;
     }
+    // Every int64_t bit pattern is a valid u64 word. Preserve the bits and
+    // retain the distinct element type on the array handle.
     if (storage_type != "bytes" && storage_type != "u8" &&
         storage_type != "bool" && storage_type != "i32" &&
-        storage_type != "i64")
+        storage_type != "i64" && !(block.type_name == "array" && storage_type == "u64"))
       return value;
 
     const auto *integer = std::get_if<int64_t>(&value);
@@ -5520,14 +5524,14 @@ void VM::executeInstruction(const Instruction &instr) {
         // Pending output is published first. A caller that has written a
         // prompt expects it on screen before the terminal stops echoing.
         outputStream() << std::flush;
-        const auto taken = terminal_support::begin_raw(mode);
+        const auto taken = terminal_support::begin_raw(mode, this);
         if (!taken.ok()) { push_error(taken.error); return; }
         push_ok_number(1);
         return;
       }
       if (fn_name == "terminal.end_raw") {
         outputStream() << std::flush;
-        const auto given_back = terminal_support::end_raw();
+        const auto given_back = terminal_support::end_raw(this);
         if (!given_back.ok()) { push_error(given_back.error); return; }
         push_ok_number(1);
         return;
@@ -5539,7 +5543,7 @@ void VM::executeInstruction(const Instruction &instr) {
         // not after it: a frame published late is a frame the person sees
         // late, however quickly it was composed.
         outputStream() << std::flush;
-        auto taken = terminal_support::read_available(timeout_ms);
+        auto taken = terminal_support::read_available(timeout_ms, this);
         if (!taken.ok()) { push_error(taken.error); return; }
         // Bytes as text, which is what crosses into Matrix. An escape
         // sequence is not valid UTF-8 as a whole: read it with

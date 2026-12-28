@@ -1654,10 +1654,9 @@ public:
     if (parsed && parsed->base_name == "array" && parsed->type_args.size() == 1)
       return validated_array_element(parsed->type_args.front(), depth + 1);
     const auto scalar = canonical_array_type(type);
-    return scalar == "i32" || scalar == "i64" || scalar == "u8" ||
-        scalar == "bool" || scalar == "f32" || scalar == "f64" || scalar == "text" || scalar == "anything" ||
-        is_array_tuple_type(type) || declared_array_record(type) || declared_array_object(type) ||
-        is_declared_enum_type(cg_, type);
+    return is_builtin_array_element(scalar) || is_array_tuple_type(type) ||
+           declared_array_record(type) || declared_array_object(type) ||
+           is_declared_enum_type(cg_, type);
   }
 
   void materialize_array_element_schema(const std::string &type, int line,
