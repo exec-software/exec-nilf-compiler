@@ -281,6 +281,11 @@ if(NILCOMPILER_POSTGRESQL_INCLUDE_DIR)
 endif()
 
 add_executable(nilcompiler src/main.cpp)
+if(MSVC)
+    # The Web Matrix fixtures overflow the default Windows thread reserve
+    # during compilation. Reserve address space only for the compiler.
+    target_link_options(nilcompiler PRIVATE "/STACK:8388608")
+endif()
 if(APPLE)
     target_sources(nilcompiler PRIVATE src/compiler_module_fingerprint_darwin.cpp)
     set_source_files_properties(src/compiler_module_fingerprint_darwin.cpp PROPERTIES
