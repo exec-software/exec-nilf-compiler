@@ -289,6 +289,12 @@ target_link_libraries(nilcompiler PRIVATE nilcompiler_core)
 target_compile_features(nilcompiler PRIVATE cxx_std_17)
 set_target_properties(nilcompiler PROPERTIES CXX_EXTENSIONS OFF)
 if(BUILD_TESTING)
+    find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME nil.library-assertion-paths
+        COMMAND "${Python3_EXECUTABLE}" -I -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/library_assertion_paths.py"
+            --compiler $<TARGET_FILE:nilcompiler>)
+    set_tests_properties(nil.library-assertion-paths PROPERTIES LABELS "tools;sdk;rc" TIMEOUT 60)
     add_executable(ny_preprocessor_identity_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/preprocessor_identity_tests.cpp")
     target_link_libraries(ny_preprocessor_identity_tests PRIVATE nilcompiler_core)

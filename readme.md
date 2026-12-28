@@ -15,11 +15,12 @@ The shared compiler core, virtual machine, hosted runtime and language front end
 - [NIL-0035: Disambiguating a name two modules both export](docs/design/NIL-0035-disambiguating-imported-names.md)
 - [NIL-0036: A multi-payload variant binds a tuple that cannot be read](docs/design/NIL-0036-multi-payload-variant-patterns.md)
 - [NIL-0093: executable context is artifact self-description](docs/design/NIL-0093-executable-context.md)
+- [NIL-0196 — Portable assertion paths in compiled libraries](docs/design/NIL-0196-library-assertion-paths.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package
 
-[NIL Framework](https://github.com/exec-software/exec-nil-framework) mounts this
+[NIL Framework](https://github.com/exec-software/exec-nilf) mounts this
 unit at `nilcompiler`. The [Execute project](djinn.nilf-compiler.nildata) and
 [version](version) identify the source archive independently of SDK releases.
 

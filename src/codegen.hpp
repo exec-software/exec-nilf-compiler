@@ -72,6 +72,8 @@ struct codegen_options {
   uint16_t nil_version_major = 0;
   uint16_t nil_version_minor = 1;
   build_mode mode = build_mode::debug_mode; // Default to debug
+  // Only library builds have validated, portable names for primary sources.
+  std::map<std::string, std::string> library_source_names;
 };
 
 // A simple NIL instruction abstraction used by codegen to assemble textual
