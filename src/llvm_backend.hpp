@@ -56,8 +56,8 @@ public:
   // initialisation, user main, context end -- is unchanged.
   void setFreestandingEntry(bool enabled);
 
-  // Select a single dependency-free x86-64 ELF leaf instead of the program
-  // entry. Empty restores normal root selection. See NIL-0236.
+  // Export one dependency-free x86-64 ELF or macOS Mach-O leaf. Empty
+  // restores normal root selection. See NIL-0236 and NIL-0237.
   void setFreestandingExport(const std::string &name);
 
   // Mark every generated definition `noredzone`, so no leaf function uses

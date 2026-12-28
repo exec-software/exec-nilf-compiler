@@ -1743,13 +1743,16 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
       return false;
     }
     const llvm::Triple target(impl_->module->getTargetTriple());
+    const bool supported_format = target.isOSBinFormatELF() ||
+                                  (target.isMacOSX() && target.isOSBinFormatMachO());
     if (!impl_->freestanding_entry || !impl_->disable_red_zone ||
         impl_->memory_mode != MemoryMode::UNSAFE_MANUAL || impl_->embed_context ||
         mod.is_library || !mod.dependencies.empty() ||
-        target.getArch() != llvm::Triple::x86_64 || !target.isOSBinFormatELF() ||
+        target.getArch() != llvm::Triple::x86_64 || !supported_format ||
         impl_->module->getDataLayout().getPointerSize() != 8) {
       std::cerr << "[NativeCodegen] --export requires standalone unmanaged "
-                   "freestanding x86_64 ELF with no red zone or embedded context\n";
+                   "freestanding x86_64 ELF or macOS Mach-O with no red zone "
+                   "or embedded context\n";
       return false;
     }
   }
@@ -9796,7 +9799,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     // Lowering an otherwise permitted instruction can introduce a runtime
     // failure path or helper. Inspect the actual IR before it can escape.
     auto &module = *impl_->module;
-    const auto *leaf = module.getFunction(impl_->export_name);
+    auto *leaf = module.getFunction(impl_->export_name);
     if (!leaf || module.size() != 1 || !module.global_empty()) {
       std::cerr << "[NativeCodegen] --export would require additional symbols\n";
       return false;
@@ -9807,6 +9810,10 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           std::cerr << "[NativeCodegen] --export would require a call\n";
           return false;
         }
+    // A validated no-call leaf cannot unwind. Tell Darwin lowering so it
+    // does not introduce compact-unwind relocations or an EH frame.
+    if (llvm::Triple(module.getTargetTriple()).isOSBinFormatMachO())
+      leaf->setDoesNotThrow();
     return verify_native_module(module, impl_->disable_red_zone);
   }
 
@@ -10371,8 +10378,19 @@ bool NativeCodegen::emitObjectFile(const std::string &path) {
                 << llvm::toString(object.takeError()) << '\n';
       return false;
     }
+    const llvm::Triple target(impl_->module->getTargetTriple());
+    const auto &binary = *object->getBinary();
+    if (binary.getArch() != llvm::Triple::x86_64 ||
+        !(target.isOSBinFormatMachO() ? binary.isMachO() : binary.isELF())) {
+      std::cerr << "[NativeCodegen] --export object does not match the target\n";
+      return false;
+    }
+    // LLVM decorates C linkage names for the target. Keep selection and IR
+    // in NIL spelling and check the one exact external name after emission.
+    const std::string external_name =
+        target.isOSBinFormatMachO() ? "_" + impl_->export_name : impl_->export_name;
     bool found = false;
-    for (const auto &symbol : object->getBinary()->symbols()) {
+    for (const auto &symbol : binary.symbols()) {
       auto flags = symbol.getFlags();
       if (!flags) {
         std::cerr << llvm::toString(flags.takeError()) << '\n';
@@ -10388,7 +10406,7 @@ bool NativeCodegen::emitObjectFile(const std::string &path) {
         std::cerr << llvm::toString(name.takeError()) << '\n';
         return false;
       }
-      if (found || *name != impl_->export_name) {
+      if (found || *name != external_name) {
         std::cerr << "[NativeCodegen] --export produced extra symbols\n";
         return false;
       }

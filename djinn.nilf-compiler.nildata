@@ -2,7 +2,7 @@ nildata 1
 object
   schema is "djinn.project.v1"
   name is "nilf-compiler"
-  version is "v1-rc.2"
+  version is "v1-rc.3"
   build is an object
     driver is "cmake-unit"
     target is "nilcompiler"

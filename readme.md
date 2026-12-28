@@ -12,9 +12,10 @@ file or standard input.
 printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 ```
 
-The native backend also supports an assembler-selected freestanding
-function for x86-64 ELF. See [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
-for the supported signature, dependency checks and verification commands.
+The native backend can emit one freestanding function for x86-64 ELF or
+macOS Mach-O. [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
+describes the signature and dependency checks. [NIL-0237](docs/design/NIL-0237-darwin-freestanding-export.md)
+describes the Darwin target, C symbol prefix and verification commands.
 
 ## Component references
 
