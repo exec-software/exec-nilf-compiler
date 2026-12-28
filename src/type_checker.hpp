@@ -15,6 +15,9 @@
 
 namespace ny {
 
+// Conservative structural test shared by switch, method and entry lowering.
+bool statement_can_fall_through(const ast_stmt *statement);
+
 // Type information structure
 struct type_info {
   std::string name;

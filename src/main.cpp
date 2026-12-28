@@ -706,6 +706,39 @@ static bool is_hive_source(const std::string &path) {
   return ny::source_extension(path) == ".hvb";
 }
 
+// A scratchpad is an ordinary checked entry function. Preserve module globals
+// for helpers, but never hoist a later initializer across executable code.
+static void lower_scratchpad(ny::ast_program &page, int line) {
+  auto body = std::make_shared<ny::ast_block_stmt>(line);
+  auto &declarations = page.declarations;
+  std::vector<ny::ast_decl_ptr> kept;
+  for (const auto &decl : declarations) {
+    if (const auto fn = std::dynamic_pointer_cast<ny::ast_function_decl>(decl);
+        fn && fn->scratch_statement) {
+      body->statements.push_back(fn->body);
+      continue;
+    }
+    if (!body->statements.empty()) {
+      if (const auto var = std::dynamic_pointer_cast<ny::ast_variable_decl>(decl);
+          var && var->initializer) {
+        var->scratch_initializer = true;
+        body->statements.push_back(std::make_shared<ny::ast_decl_stmt>(var, var->line));
+      }
+    }
+    kept.push_back(decl);
+  }
+  const auto last = body->statements.back()->line;
+  if (ny::statement_can_fall_through(body.get()))
+    body->statements.push_back(std::make_shared<ny::ast_return_stmt>(
+        ny::make_number_literal("0", last), last));
+  auto entry = std::make_shared<ny::ast_function_decl>(
+      "main", std::vector<ny::ast_param>{}, "i32", body);
+  entry->line = line;
+  entry->source_file = page.filename;
+  kept.push_back(std::move(entry));
+  declarations = std::move(kept);
+}
+
 static int convert_nildata(const std::string &operation, const std::string &path) {
   try {
     const auto input = ny::detail::read_regular_file_bounded(path, nil::data::max_bytes);
@@ -1610,6 +1643,43 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
 
   if (import_resolution_failed)
     return 1;
+
+  // Decide once across all inputs, independently of dependency traversal
+  // order. A loose statement must never become an import-time side effect.
+  unit *scratch = nullptr;
+  int scratch_line = 0;
+  bool has_main = false;
+  const auto entry_error = [&](const unit &source, int line, const std::string &message) {
+    if (analysis) analysis->add("NIL0005", "error", message, source.path, line);
+    std::cerr << source.path << ":" << line << ": error NIL0005: " << message << "\n";
+    return 1;
+  };
+  for (auto &source : units) {
+    for (const auto &decl : source.program->declarations) {
+      if (!decl) continue;
+      if (scratch == &source && decl->kind == ny::ast_node_kind::module_decl_node)
+        return entry_error(source, decl->line, "Declare the module before scratchpad statements");
+      const auto fn = std::dynamic_pointer_cast<ny::ast_function_decl>(decl);
+      if (!fn) continue;
+      if (!fn->scratch_statement) {
+        if (fn->name == "main") has_main = true;
+        continue;
+      }
+      if (!source.primary && !(analysis && analysis->primary_path == source.path))
+        return entry_error(source, fn->line, "Imported pages cannot contain scratchpad statements");
+      if (emit_library)
+        return entry_error(source, fn->line, "A library cannot contain scratchpad statements");
+      if (scratch && scratch != &source)
+        return entry_error(source, fn->line, "Only one input page may contain scratchpad statements");
+      if (!scratch) {
+        scratch = &source;
+        scratch_line = fn->line;
+      }
+    }
+  }
+  if (scratch && has_main)
+    return entry_error(*scratch, scratch_line, "Choose either an explicit 'main' or scratchpad statements");
+  if (scratch) lower_scratchpad(*scratch->program, scratch_line);
 
   // ... (existing module resolution and topological sort)
   // Build module name set and map

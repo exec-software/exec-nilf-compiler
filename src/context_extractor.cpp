@@ -543,7 +543,8 @@ void context_extractor::extract_from_ast(
       continue;
 
     if (auto func = std::dynamic_pointer_cast<ast_function_decl>(decl)) {
-      visit_function(func, filename, current_module_prefix_);
+      if (!func->scratch_statement)
+        visit_function(func, filename, current_module_prefix_);
     } else if (auto struc = std::dynamic_pointer_cast<ast_struct_decl>(decl)) {
       visit_struct(struc, filename, current_module_prefix_);
     } else if (auto cls = std::dynamic_pointer_cast<ast_class_decl>(decl)) {

@@ -2057,6 +2057,12 @@ public:
           ds.declaration->kind == ast_node_kind::variable_decl_node) {
         const auto &vd =
             static_cast<const ast_variable_decl &>(*ds.declaration);
+        if (vd.scratch_initializer) {
+          emit_expr(*vd.initializer, vd.type_name);
+          emit_scalar_boundary(vd.type_name ? vd.type_name : vd.initializer->inferred_type, vd.line);
+          push_instr("STORE_GLOBAL", {cg_.global_storage_names_.at(&vd)}, vd.line);
+          break;
+        }
         if (!vd.tuple_bindings.empty()) {
           if (!vd.initializer || !vd.type_name) {
             cg_.reject_codegen_construct(ds.line, "tuple destructuring requires checked tuple types", "enable type checking");
@@ -7079,7 +7085,7 @@ codegen::assemble_module(const ast_program &program,
         reject_codegen_construct(vd->line, "an anything global requires an initial value",
             "initialize it or use Option<anything> for absence");
       }
-      if (vd->initializer) {
+      if (vd->initializer && !vd->scratch_initializer) {
         // Use a temporary emitter to emit the initializer expression
         const auto &storage = global_storage_names_.at(vd);
         std::string var_module = global_var_modules_.at(storage);

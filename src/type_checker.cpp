@@ -4469,6 +4469,11 @@ void type_checker::visit(ast_println_stmt &s) {
 }
 
 void type_checker::visit(ast_decl_stmt &s) {
+  // The original module declaration owns type inference, mutability and
+  // semantic provenance. The scratch entry only schedules its store.
+  if (s.declaration && s.declaration->kind == ast_node_kind::variable_decl_node &&
+      static_cast<const ast_variable_decl &>(*s.declaration).scratch_initializer)
+    return;
   if (s.declaration) check_test_target(*s.declaration);
   if (s.declaration) {
     s.declaration->accept(*this);
@@ -5468,9 +5473,9 @@ void type_checker::visit(ast_continue_stmt &s) {
 }
 
 // Conservative structural proof: inner loops and statement switches can reach
-// their successor; direct transfers leave this case. This intentionally does
+// their successor; direct transfers leave this block. This intentionally does
 // not infer termination from conditions or assume a loop executes at least once.
-static bool switch_body_can_fall_through(const ast_stmt *statement) {
+bool statement_can_fall_through(const ast_stmt *statement) {
   if (!statement) return true;
   switch (statement->kind) {
   case ast_node_kind::break_stmt_node:
@@ -5480,17 +5485,17 @@ static bool switch_body_can_fall_through(const ast_stmt *statement) {
     return false;
   case ast_node_kind::block_stmt_node:
     for (const auto &item : static_cast<const ast_block_stmt &>(*statement).statements)
-      if (!switch_body_can_fall_through(item.get())) return false;
+      if (!statement_can_fall_through(item.get())) return false;
     return true;
   case ast_node_kind::if_stmt_node: {
     const auto &value = static_cast<const ast_if_stmt &>(*statement);
-    return switch_body_can_fall_through(value.then_branch.get()) ||
-           switch_body_can_fall_through(value.else_branch.get());
+    return statement_can_fall_through(value.then_branch.get()) ||
+           statement_can_fall_through(value.else_branch.get());
   }
   case ast_node_kind::match_stmt_node: {
     const auto &match = static_cast<const ast_match_stmt &>(*statement);
     for (const auto &arm : match.arms) {
-      if (switch_body_can_fall_through(arm.body.get())) return true;
+      if (statement_can_fall_through(arm.body.get())) return true;
       if (!arm.guard && (arm.pattern.kind == ast_pattern_kind::wildcard_pattern ||
                          arm.pattern.kind == ast_pattern_kind::variable_pattern))
         return false;
@@ -5499,10 +5504,10 @@ static bool switch_body_can_fall_through(const ast_stmt *statement) {
   }
   case ast_node_kind::attempt_stmt_node: {
     const auto &value = static_cast<const ast_attempt_stmt &>(*statement);
-    if (!switch_body_can_fall_through(value.recover.get())) return false;
-    if (switch_body_can_fall_through(value.body.get())) return true;
+    if (!statement_can_fall_through(value.recover.get())) return false;
+    if (statement_can_fall_through(value.body.get())) return true;
     for (const auto &handler : value.handlers)
-      if (handler && switch_body_can_fall_through(handler->body.get())) return true;
+      if (handler && statement_can_fall_through(handler->body.get())) return true;
     return false;
   }
   default: return true;
@@ -5637,7 +5642,7 @@ std::optional<type_info> type_checker::check_switch(ast_node &node,
   if (value_switch) {
     bool suffix_exits = false;
     for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) {
-      suffix_exits = !switch_body_can_fall_through(arm->body.get()) || suffix_exits;
+      suffix_exits = !statement_can_fall_through(arm->body.get()) || suffix_exits;
       if (!suffix_exits)
         add_error(arm->line, "Switch expression case can reach the end without producing a value");
     }
@@ -9880,7 +9885,7 @@ void type_checker::visit(ast_trait_decl &p) {
     if (!method_names.insert(method->name).second)
       add_error(method->line, "Duplicate trait method '" + method->name + "'");
     if (method->body && method->return_type.value_or("void") != "void" &&
-        switch_body_can_fall_through(method->body.get()))
+        statement_can_fall_through(method->body.get()))
       add_error(method->line, "Default trait method '" + method->name +
                 "' can reach the end without returning a value");
     symbols_.enter_scope();

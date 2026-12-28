@@ -1247,20 +1247,17 @@ std::shared_ptr<ast_decl> parser::parse_declaration() {
     return decl;
   }
 
-  // If not a declaration: attempt to parse a top-level statement as an
-  // expr_stmt Not all languages allow top-level statements; we keep this for
-  // living tests.
+  // Keep the original statement and source order until the driver knows
+  // which pages were supplied as inputs and which were only imported.
+  const auto start = peek();
   auto stmt = parse_statement();
   if (stmt) {
-    // Wrap statement in a top-level declaration node if needed (use a function
-    // decl wrapper) For now: create a synthetic top-level function 'main' if
-    // none exist.
-    auto fn = std::make_shared<ast_function_decl>("__anonymous_top_level");
-    fn->body = std::static_pointer_cast<ast_stmt>(stmt);
-    if (!collected_annotations.empty()) {
-      for (const auto &a : collected_annotations)
-        fn->add_annotation(a);
-    }
+    if (!collected_annotations.empty() || visibility != visibility_kind::visibility_private)
+      add_error(start, "A scratchpad statement cannot carry declaration modifiers");
+    auto fn = std::make_shared<ast_function_decl>("");
+    fn->scratch_statement = true;
+    fn->line = start.line;
+    fn->body = std::move(stmt);
     return fn;
   }
 

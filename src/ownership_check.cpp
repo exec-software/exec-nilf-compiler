@@ -246,8 +246,11 @@ private:
   void declaration(ast_decl *decl, bool local_scope) {
     if (!decl) return;
     switch (decl->kind) {
-    case ast_node_kind::variable_decl_node:
-      local(static_cast<ast_variable_decl &>(*decl), local_scope); break;
+    case ast_node_kind::variable_decl_node: {
+      auto &var = static_cast<ast_variable_decl &>(*decl);
+      if (!local_scope || !var.scratch_initializer) local(var, local_scope);
+      break;
+    }
     case ast_node_kind::function_decl_node:
       function(static_cast<ast_function_decl &>(*decl)); break;
     case ast_node_kind::struct_decl_node:

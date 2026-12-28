@@ -381,6 +381,13 @@ if(BUILD_TESTING)
             LABELS "native;runtime;stdlib" TIMEOUT 120)
     endif()
     if(NOT NILCOMPILER_STANDALONE)
+        add_test(NAME nil.scratchpad
+            COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/scratchpad.py"
+                --compiler $<TARGET_FILE:nilcompiler>
+                --interpreter $<TARGET_FILE:nilinterpreter>
+                --llvm "${NIL_ENABLE_LLVM}")
+        set_tests_properties(nil.scratchpad PROPERTIES LABELS "ny;matrix;routes" TIMEOUT 180)
         add_test(NAME matrix.expression-joins
             COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/expression_joins.py"
