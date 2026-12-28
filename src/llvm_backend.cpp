@@ -49,6 +49,7 @@
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/ObjectFile.h"
 #include "llvm/Support/CodeGen.h"
 #include "llvm/Support/DynamicLibrary.h"
 #include "llvm/Support/FileSystem.h"
@@ -946,7 +947,8 @@ parse_call_argument_count(const nil_instruction &instruction,
 }
 
 static std::optional<std::unordered_set<const nil_function *>>
-collect_native_reachable_functions(const nil_module &mod) {
+collect_native_reachable_functions(const nil_module &mod,
+                                   const std::string &export_name) {
   std::unordered_set<const nil_function *> reachable;
   std::vector<const nil_function *> worklist;
   std::unordered_map<std::string, std::vector<const nil_function *>>
@@ -981,8 +983,63 @@ collect_native_reachable_functions(const nil_module &mod) {
   // Native executables enter through main. Global initialization is also a
   // platform root: older and hand-written NIL does not necessarily carry the
   // synthetic CALL that current source lowering inserts into main.
-  add_root("main");
-  add_root("__globals_init__");
+  if (export_name.empty()) {
+    add_root("main");
+    add_root("__globals_init__");
+  } else {
+    add_root(export_name);
+    if (worklist.empty()) {
+      if (valid)
+        std::cerr << "[NativeCodegen] --export function '" << export_name
+                  << "' was not found\n";
+      return std::nullopt;
+    }
+    const auto &leaf = *worklist.front();
+    if (leaf.return_type != "i64" || leaf.params.size() > 6 ||
+        std::any_of(leaf.params.begin(), leaf.params.end(), [](const auto &param) {
+          const auto type = nil_parameter_type(param);
+          return type != "i64" && type != "ptr<i32>";
+        })) {
+      std::cerr << "[NativeCodegen] --export requires up to six i64 or "
+                   "ptr<i32> arguments and an i64 result\n";
+      return std::nullopt;
+    }
+    // An export cannot run an initializer. Reject global state even in
+    // otherwise unreachable functions so its omission is never silent.
+    for (const auto &fn : mod.functions) {
+      if (fn.name == "__globals_init__" ||
+          std::any_of(fn.body.begin(), fn.body.end(), [](const auto &ins) {
+            const auto op = stringToOpcode(ins.opname);
+            return op == Opcode::LOAD_GLOBAL || op == Opcode::STORE_GLOBAL ||
+                   op == Opcode::INTEROP_CALL;
+          })) {
+        std::cerr << "[NativeCodegen] --export does not support globals "
+                     "or interop imports\n";
+        return std::nullopt;
+      }
+    }
+    if (std::none_of(leaf.body.begin(), leaf.body.end(), [](const auto &ins) {
+          return ins.opname == "RET" && ins.args.empty();
+        })) {
+      std::cerr << "[NativeCodegen] --export requires an explicit return\n";
+      return std::nullopt;
+    }
+    // Resolve only the selected leaf. Do not let a new opcode or a call
+    // to another NIL definition silently widen this ABI.
+    static const std::unordered_set<std::string> leaf_opcodes = {
+        "PUSH_CONST", "LOAD_LOCAL", "STORE_LOCAL", "CAST", "GET_INDEX",
+        "SET_INDEX", "NEG", "ADD", "SUB", "MUL", "CMP_EQ", "CMP_NE",
+        "CMP_LT", "CMP_LE", "CMP_GT", "CMP_GE", "LABEL", "JMP",
+        "JMP_IF", "JMP_IF_NOT", "RET"};
+    for (const auto &ins : leaf.body) {
+      if (!leaf_opcodes.count(ins.opname)) {
+        std::cerr << "[NativeCodegen] --export does not support "
+                  << ins.opname << " in '" << export_name << "'\n";
+        return std::nullopt;
+      }
+    }
+    return reachable;
+  }
   if (!valid)
     return std::nullopt;
 
@@ -1326,6 +1383,7 @@ struct NativeCodegen::Impl {
   MemoryMode memory_mode = MemoryMode::UNSAFE_MANUAL;
   bool embed_context = false;
   bool freestanding_entry = false;
+  std::string export_name;
   bool disable_red_zone = false;
   NativeCodegen::CodeModel code_model = NativeCodegen::CodeModel::Host;
   std::string requested_triple;
@@ -1522,6 +1580,10 @@ void NativeCodegen::setFreestandingEntry(bool enabled) {
   impl_->freestanding_entry = enabled;
 }
 
+void NativeCodegen::setFreestandingExport(const std::string &name) {
+  impl_->export_name = name;
+}
+
 void NativeCodegen::setDisableRedZone(bool enabled) {
   impl_->disable_red_zone = enabled;
 }
@@ -1638,6 +1700,24 @@ bool NativeCodegen::initialize() {
   return true;
 }
 
+static bool verify_native_module(llvm::Module &module, bool disable_red_zone) {
+  if (disable_red_zone) {
+    for (auto &function : module) {
+      if (function.isDeclaration()) continue;
+      function.addFnAttr(llvm::Attribute::NoRedZone);
+    }
+  }
+
+  std::string err;
+  llvm::raw_string_ostream err_s(err);
+  if (llvm::verifyModule(module, &err_s)) {
+    err_s.flush();
+    std::cerr << "[NativeCodegen] module verify failures: " << err << std::endl;
+    return false;
+  }
+  return true;
+}
+
 bool NativeCodegen::generateModule(const nil_module &mod) {
   for (const auto &fn : mod.functions) {
     if (has_nil_import(fn.annotations)) {
@@ -1650,6 +1730,29 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
   if (!impl_->context || !impl_->module)
     return false;
 
+  const bool exporting = !impl_->export_name.empty();
+  if (exporting) {
+    const auto &name = impl_->export_name;
+    const auto separator = name.find("__");
+    if (separator == std::string::npos || separator + 2 >= name.size() ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                               "0123456789_") != std::string::npos ||
+        name.front() == '_' || std::isdigit(static_cast<unsigned char>(name.front()))) {
+      std::cerr << "[NativeCodegen] --export needs a qualified NIL name "
+                   "such as reply__result\n";
+      return false;
+    }
+    const llvm::Triple target(impl_->module->getTargetTriple());
+    if (!impl_->freestanding_entry || !impl_->disable_red_zone ||
+        impl_->memory_mode != MemoryMode::UNSAFE_MANUAL || impl_->embed_context ||
+        mod.is_library || !mod.dependencies.empty() ||
+        target.getArch() != llvm::Triple::x86_64 || !target.isOSBinFormatELF() ||
+        impl_->module->getDataLayout().getPointerSize() != 8) {
+      std::cerr << "[NativeCodegen] --export requires standalone unmanaged "
+                   "freestanding x86_64 ELF with no red zone or embedded context\n";
+      return false;
+    }
+  }
   std::vector<std::uint8_t> context_manifest;
   if (impl_->embed_context) {
     const llvm::Triple target(impl_->module->getTargetTriple());
@@ -1699,7 +1802,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
   }
 
   const auto reachable_functions_result =
-      collect_native_reachable_functions(mod);
+      collect_native_reachable_functions(mod, impl_->export_name);
   if (!reachable_functions_result)
     return false;
   const auto &reachable_functions = *reachable_functions_result;
@@ -2887,16 +2990,15 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
   };
 
   // 1. Declare all functions first. Ordinary Ny functions are private,
-  // backend-named implementation details; only the generated platform `main`
-  // is exported. Besides giving Ny a stable namespace boundary, this prevents
-  // a source function named like a libc/runtime dependency from interposing on
-  // that dependency when the final executable is linked.
+  // backend-named implementation details unless an explicit freestanding
+  // export replaces the generated entry. Private names prevent a source
+  // function from interposing on a libc/runtime dependency at link time.
   std::unordered_map<std::string, llvm::Function *> native_functions;
   std::size_t native_function_index = 0;
   for (const auto &fn : mod.functions) {
     if (reachable_functions.count(&fn) == 0)
       continue;
-    // Native entry points are called directly by the platform/JIT with no Ny
+    // Normal program entry points are called by the platform/JIT with no Ny
     // arguments. Keep this invariant in the backend as well as the type
     // checker so --no-typecheck cannot manufacture an invalid main ABI.
     if (fn.name == "main" && !fn.params.empty()) {
@@ -2933,8 +3035,10 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     llvm::FunctionType *ft =
         llvm::FunctionType::get(ret_type, param_types, false);
     auto *native_function = llvm::Function::Create(
-        ft, llvm::Function::InternalLinkage,
-        "__ny_function." + std::to_string(native_function_index++),
+        ft, exporting ? llvm::Function::ExternalLinkage
+                      : llvm::Function::InternalLinkage,
+        exporting ? fn.name
+                  : "__ny_function." + std::to_string(native_function_index++),
         *impl_->module);
     if (!native_functions.emplace(fn.name, native_function).second) {
       std::cerr << "[NativeCodegen] reachable function name '" << fn.name
@@ -2976,6 +3080,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     // generated function and available line, without inventing a source path.
     // The runtime makes this a no-op unless memory recording was requested.
     const auto emit_profile_site = [&](const std::string &file, int line) {
+      if (exporting) return;
       auto *pointer = llvm::PointerType::getUnqual(ctx);
       auto *word = llvm::Type::getInt64Ty(ctx);
       auto site = impl_->module->getOrInsertFunction("nyrt_profile_site",
@@ -9687,6 +9792,24 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     }
   }
 
+  if (exporting) {
+    // Lowering an otherwise permitted instruction can introduce a runtime
+    // failure path or helper. Inspect the actual IR before it can escape.
+    auto &module = *impl_->module;
+    const auto *leaf = module.getFunction(impl_->export_name);
+    if (!leaf || module.size() != 1 || !module.global_empty()) {
+      std::cerr << "[NativeCodegen] --export would require additional symbols\n";
+      return false;
+    }
+    for (const auto &block : *leaf)
+      for (const auto &instruction : block)
+        if (llvm::isa<llvm::CallBase>(instruction)) {
+          std::cerr << "[NativeCodegen] --export would require a call\n";
+          return false;
+        }
+    return verify_native_module(module, impl_->disable_red_zone);
+  }
+
   const auto ny_main_function = native_functions.find("main");
   auto *ny_main = ny_main_function == native_functions.end()
                       ? nullptr
@@ -9919,21 +10042,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     llvm::appendToUsed(*impl_->module, {manifest});
   }
 
-  if (impl_->disable_red_zone) {
-    for (auto &function : *impl_->module) {
-      if (function.isDeclaration()) continue;
-      function.addFnAttr(llvm::Attribute::NoRedZone);
-    }
-  }
-
-  std::string err;
-  llvm::raw_string_ostream err_s(err);
-  if (llvm::verifyModule(*impl_->module, &err_s)) {
-    err_s.flush();
-    std::cerr << "[NativeCodegen] module verify failures: " << err << std::endl;
-    return false;
-  }
-  return true;
+  return verify_native_module(*impl_->module, impl_->disable_red_zone);
 }
 
 int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
@@ -10252,6 +10361,43 @@ bool NativeCodegen::emitObjectFile(const std::string &path) {
     std::cerr << "Could not finish object file: " << output_error.message()
               << "\n";
     return false;
+  }
+  // Target lowering can synthesize libcalls after IR verification. The
+  // assembler publishes this staged object only after the symbol check.
+  if (!impl_->export_name.empty()) {
+    auto object = llvm::object::ObjectFile::createObjectFile(path);
+    if (!object) {
+      std::cerr << "[NativeCodegen] --export object inspection failed: "
+                << llvm::toString(object.takeError()) << '\n';
+      return false;
+    }
+    bool found = false;
+    for (const auto &symbol : object->getBinary()->symbols()) {
+      auto flags = symbol.getFlags();
+      if (!flags) {
+        std::cerr << llvm::toString(flags.takeError()) << '\n';
+        return false;
+      }
+      if (*flags & llvm::object::SymbolRef::SF_Undefined) {
+        std::cerr << "[NativeCodegen] --export left an unresolved symbol\n";
+        return false;
+      }
+      if (!(*flags & llvm::object::SymbolRef::SF_Global)) continue;
+      auto name = symbol.getName();
+      if (!name) {
+        std::cerr << llvm::toString(name.takeError()) << '\n';
+        return false;
+      }
+      if (found || *name != impl_->export_name) {
+        std::cerr << "[NativeCodegen] --export produced extra symbols\n";
+        return false;
+      }
+      found = true;
+    }
+    if (!found) {
+      std::cerr << "[NativeCodegen] requested --export symbol was not emitted\n";
+      return false;
+    }
   }
   diag_info("[llvm] Wrote object file to " + path);
   return true;

@@ -56,6 +56,10 @@ public:
   // initialisation, user main, context end -- is unchanged.
   void setFreestandingEntry(bool enabled);
 
+  // Select a single dependency-free x86-64 ELF leaf instead of the program
+  // entry. Empty restores normal root selection. See NIL-0236.
+  void setFreestandingExport(const std::string &name);
+
   // Mark every generated definition `noredzone`, so no leaf function uses
   // the 128 bytes below the stack pointer. A kernel or interrupt-reentrant
   // target needs that; a user-space target whose interrupt entry switches

@@ -12,6 +12,10 @@ file or standard input.
 printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 ```
 
+The native backend also supports an assembler-selected freestanding
+function for x86-64 ELF. See [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
+for the supported signature, dependency checks and verification commands.
+
 ## Component references
 
 - [Hosted Matrix submissions and sessions](docs/design/NIL-0206-matrix-sessions.md)
