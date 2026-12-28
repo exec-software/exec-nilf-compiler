@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 #ifdef NY_HAS_LLVM
 
@@ -2841,6 +2842,52 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     native_struct_layouts.emplace(&definition, std::move(layout));
   }
 
+  // The C ABI returns independent slots. Resolve the record fields by name,
+  // so the standard library can reorder them without changing that ABI.
+  auto emit_record_result = [&](const NativeStructLayout &layout,
+      const std::string &result_type, llvm::Value *status, llvm::Value *error_out,
+      std::initializer_list<std::pair<const char *, llvm::AllocaInst *>> fields) {
+    auto *pointer = llvm::PointerType::getUnqual(ctx);
+    auto *word = llvm::Type::getInt64Ty(ctx);
+    auto *success = llvm::BasicBlock::Create(ctx, "record.success", impl_->current_function);
+    auto *failure = llvm::BasicBlock::Create(ctx, "record.failure", impl_->current_function);
+    impl_->builder->CreateCondBr(impl_->builder->CreateIsNotNull(status), success, failure);
+    impl_->builder->SetInsertPoint(failure);
+    auto *error = impl_->builder->CreateLoad(pointer, error_out);
+    auto *failed = emit_single_payload_variant("Result::Error", error, result_type, "text");
+    if (!failed) return false;
+    impl_->builder->CreateRet(failed);
+
+    impl_->builder->SetInsertPoint(success);
+    // Load managed values before allocating the record. Root instrumentation
+    // must be able to see them if that allocation triggers collection.
+    std::vector<std::pair<unsigned, llvm::Value *>> values;
+    for (const auto &[name, slot] : fields) {
+      values.emplace_back(layout.field_indices.at(name),
+                          impl_->builder->CreateLoad(slot->getAllocatedType(), slot));
+    }
+    const auto size = impl_->module->getDataLayout()
+        .getTypeAllocSize(layout.llvm_type).getFixedValue();
+    const bool managed = impl_->memory_mode == MemoryMode::SAFE_GC;
+    auto *allocate_type = llvm::FunctionType::get(
+        pointer, {managed ? word : native_size_type}, false);
+    auto allocate = impl_->module->getOrInsertFunction(
+        managed ? "nyrt_alloc" : "malloc", allocate_type);
+    auto *record = impl_->builder->CreateCall(allocate_type, allocate.getCallee(),
+        {managed ? llvm::ConstantInt::get(word, size) : native_size_constant(size)});
+    emit_allocation_null_check(record, layout.definition->name);
+    impl_->setNilType(record, layout.definition->name);
+    for (const auto &[index, value] : values) {
+      auto *field = impl_->builder->CreateStructGEP(layout.llvm_type, record, index);
+      impl_->builder->CreateStore(value, field);
+    }
+    auto *ok = emit_single_payload_variant("Result::Ok", record, result_type,
+                                           layout.definition->name);
+    if (!ok) return false;
+    impl_->builder->CreateRet(ok);
+    return true;
+  };
+
   auto llvm_type_for_nil_abi = [&](const std::string &type) -> llvm::Type * {
     const auto handle_kind = native_handle_kind_for_nil_type(mod, type);
     if (handle_kind == native_handle_kind::text ||
@@ -3803,6 +3850,64 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           return false;
         impl_->builder->CreateRet(error_variant);
         annotation_handled = true;
+      } else if (dispatch_name == "@intrinsic" && dispatch_provider == "process.run") {
+        if (impl_->freestanding_entry) {
+          std::cerr << "[NativeCodegen] process.run requires a hosted runtime\n";
+          return false;
+        }
+        const std::string record_type = "nil::std::system::process::process_result";
+        const std::string result_type = "nil::std::core::Result<" + record_type + ",text>";
+        const auto *record = find_native_aggregate_definition(mod, record_type);
+        const auto layout = native_struct_layouts.find(record);
+        const auto *schema = find_nil_enum_definition(mod, fn.return_type);
+        bool ok = false, error = false;
+        if (schema && ui::abi_type(schema->name) == result_type && schema->variants.size() == 2) {
+          for (const auto &variant : schema->variants) {
+            const auto type = ui::abi_type(variant.associated_type);
+            if (variant.name == "Ok" && type == record_type) ok = true;
+            if (variant.name == "Error" && type == "text") error = true;
+          }
+        }
+        const auto field_is = [&](const char *name, const char *type) {
+          const auto field = layout->second.field_indices.find(name);
+          return field != layout->second.field_indices.end() &&
+                 ui::abi_type(layout->second.field_nil_types[field->second]) == type;
+        };
+        const bool timed = fn.params.size() == 3;
+        if (!ok || !error || !record || ui::abi_type(record->name) != record_type ||
+            record->fields.size() != 3 || layout == native_struct_layouts.end() ||
+            layout->second.hidden_fields || !field_is("exit_code", "i64") ||
+            !field_is("stdout", "text") || !field_is("stderr", "text") ||
+            ui::abi_type(fn.return_type) != result_type || !fn.generic_params.empty() ||
+            (!timed && fn.params.size() != 2) ||
+            ui::abi_type(nil_parameter_type(fn.params[0])) != "text" ||
+            ui::abi_type(nil_parameter_type(fn.params[1])) != "array<text>" ||
+            (timed && ui::abi_type(nil_parameter_type(fn.params[2])) != "i64") ||
+            impl_->current_function->arg_size() != fn.params.size() ||
+            !impl_->current_function->getReturnType()->isIntegerTy(64)) {
+          std::cerr << "[NativeCodegen] process.run requires (text, array<text>[, i64]) "
+                       "-> Result<process_result, text> with the standard exit_code, stdout "
+                       "and stderr fields\n";
+          return false;
+        }
+        auto *pointer = llvm::PointerType::getUnqual(ctx);
+        auto *word = llvm::Type::getInt64Ty(ctx);
+        auto *exit_code = impl_->builder->CreateAlloca(word);
+        auto *out = impl_->builder->CreateAlloca(pointer);
+        auto *err = impl_->builder->CreateAlloca(pointer);
+        auto *error_out = impl_->builder->CreateAlloca(pointer);
+        auto *runtime_type = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx),
+            {pointer, pointer, word, pointer, pointer, pointer, pointer}, false);
+        auto runtime = impl_->module->getOrInsertFunction("nyrt_process_run_v1", runtime_type);
+        llvm::Value *timeout = llvm::ConstantInt::get(word, 0);
+        if (timed) timeout = impl_->current_function->getArg(2);
+        auto *status = impl_->builder->CreateCall(runtime_type, runtime.getCallee(),
+            {impl_->current_function->getArg(0), impl_->current_function->getArg(1),
+             timeout, exit_code, out, err, error_out});
+        if (!emit_record_result(layout->second, fn.return_type, status, error_out,
+                                {{"exit_code", exit_code}, {"stdout", out}, {"stderr", err}}))
+          return false;
+        annotation_handled = true;
       } else if (dispatch_name == "@intrinsic" &&
                  dispatch_provider == "file.read_rooted_snapshot") {
         const auto result_arguments =
@@ -3863,50 +3968,10 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             {impl_->current_function->getArg(0), impl_->current_function->getArg(1),
              impl_->current_function->getArg(2), bytes_out, modified_out,
              digest_out, error_out});
-        auto *success = llvm::BasicBlock::Create(ctx, "snapshot.success",
-                                               impl_->current_function);
-        auto *failure = llvm::BasicBlock::Create(ctx, "snapshot.failure",
-                                               impl_->current_function);
-        impl_->builder->CreateCondBr(impl_->builder->CreateICmpNE(
-            status, llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 0)),
-            success, failure);
-        impl_->builder->SetInsertPoint(success);
-        const auto allocation_size = impl_->module->getDataLayout()
-            .getTypeAllocSize(layout_it->second.llvm_type).getFixedValue();
-        llvm::Value *record = nullptr;
-        if (impl_->memory_mode == MemoryMode::SAFE_GC) {
-          auto *allocate_type = llvm::FunctionType::get(pointer_type, {word_type}, false);
-          auto allocate = impl_->module->getOrInsertFunction("nyrt_alloc", allocate_type);
-          record = impl_->builder->CreateCall(allocate_type, allocate.getCallee(),
-              {llvm::ConstantInt::get(word_type, allocation_size)});
-        } else {
-          auto *allocate_type = llvm::FunctionType::get(pointer_type, {native_size_type}, false);
-          auto allocate = impl_->module->getOrInsertFunction("malloc", allocate_type);
-          record = impl_->builder->CreateCall(allocate_type, allocate.getCallee(),
-              {native_size_constant(allocation_size)});
-        }
-        emit_allocation_null_check(record, "FileSnapshot");
-        impl_->setNilType(record, definition->name);
-        llvm::Value *values[] = {
-            impl_->builder->CreateLoad(pointer_type, bytes_out),
-            impl_->builder->CreateLoad(word_type, modified_out),
-            impl_->builder->CreateLoad(pointer_type, digest_out)};
-        for (std::size_t index = 0; index < 3; ++index) {
-          const auto field_index = layout_it->second.field_indices.at(required_fields[index].first);
-          auto *field_pointer = impl_->builder->CreateStructGEP(
-              layout_it->second.llvm_type, record, field_index);
-          impl_->builder->CreateStore(values[index], field_pointer);
-        }
-        auto *ok = emit_single_payload_variant("Result::Ok", record,
-                                               fn.return_type, definition->name);
-        if (!ok) return false;
-        impl_->builder->CreateRet(ok);
-        impl_->builder->SetInsertPoint(failure);
-        auto *error = impl_->builder->CreateLoad(pointer_type, error_out);
-        auto *failed = emit_single_payload_variant("Result::Error", error,
-                                                   fn.return_type, "text");
-        if (!failed) return false;
-        impl_->builder->CreateRet(failed);
+        if (!emit_record_result(layout_it->second, fn.return_type, status, error_out,
+                                {{"content", bytes_out}, {"modified_ms", modified_out},
+                                 {"sha256", digest_out}}))
+          return false;
         annotation_handled = true;
       } else if (ann.find("@intrinsic(\"file.read_regular_bytes\")") !=
                      std::string::npos ||
@@ -10112,6 +10177,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_read_line", &nyrt_read_line);
   expose_runtime_symbol("nyrt_flush_stdout", &nyrt_flush_stdout);
   expose_runtime_symbol("nyrt_regex_validate", &nyrt_regex_validate);
+  expose_runtime_symbol("nyrt_process_run_v1", &nyrt_process_run_v1);
   expose_runtime_symbol("nyrt_nildata_v1_request", &nyrt_nildata_v1_request);
   expose_runtime_symbol("nyrt_regex_search", &nyrt_regex_search);
   expose_runtime_symbol("nyrt_regex_group_index", &nyrt_regex_group_index);

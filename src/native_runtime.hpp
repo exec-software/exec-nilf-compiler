@@ -255,6 +255,13 @@ void nyrt_write_stderr(const char *text, std::int32_t newline) noexcept;
 const char *nyrt_read_line() noexcept;
 void nyrt_flush_stdout() noexcept;
 
+// Captured process I/O. The compiler wraps these fields in the language's
+// nominal process_result and Result. A nonzero child exit is still success.
+std::int32_t nyrt_process_run_v1(
+    const char *program, const void *arguments, std::int64_t timeout_ms,
+    std::int64_t *exit_code, const char **out, const char **err,
+    const char **error) noexcept;
+
 // NILData v1 returns managed array<text> [error, payload]. An empty error
 // denotes success; no process-global document handles or borrowed text escape.
 void *nyrt_nildata_v1_request(const char *operation, const char *source,

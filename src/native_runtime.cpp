@@ -4,6 +4,7 @@
 #include "../../common/content_digest.hpp"
 #include "../../common/windows_environment.hpp"
 #include "ordinary_io_intrinsic.hpp"
+#include "process_capture.hpp"
 #include "dynamic_type.hpp"
 #include "database_runtime.hpp"
 #include "ui_runtime.hpp"
@@ -1850,6 +1851,63 @@ const char *nyrt_read_line() noexcept {
 }
 
 void nyrt_flush_stdout() noexcept { std::fflush(stdout); }
+
+std::int32_t nyrt_process_run_v1(
+    const char *program, const void *arguments, std::int64_t timeout_ms,
+    std::int64_t *exit_code, const char **out, const char **err,
+    const char **error) noexcept {
+  if (exit_code) *exit_code = 0;
+  if (out) *out = nullptr;
+  if (err) *err = nullptr;
+  if (error) *error = nullptr;
+  if (!program || !exit_code || !out || !err || !error) {
+    set_error(error, "process.run: invalid arguments");
+    return 0;
+  }
+  try {
+    const auto count = nyrt_array_length(arguments, NYRT_ARRAY_TEXT);
+    if (count < 0) {
+      set_error(error, "process.run: expected array<text>");
+      return 0;
+    }
+    std::vector<std::string> argv;
+    argv.reserve(static_cast<std::size_t>(count));
+    for (std::int64_t i = 0; i < count; ++i) {
+      const auto *value = reinterpret_cast<const char *>(
+          nyrt_array_get(arguments, NYRT_ARRAY_TEXT, i));
+      if (!value) {
+        set_error(error, "process.run: every argument must be text");
+        return 0;
+      }
+      argv.emplace_back(value);
+    }
+    const auto result = ny::process_capture::run(program, argv, timeout_ms);
+    if (!result.error.empty()) {
+      set_error(error, result.error);
+      return 0;
+    }
+    // Native text is NUL-terminated. Never hand out a successful prefix of
+    // binary output as though it were the complete captured text.
+    if (result.out.find('\0') != std::string::npos ||
+        result.err.find('\0') != std::string::npos) {
+      set_error(error, "process.run: native text cannot represent NUL in captured output");
+      return 0;
+    }
+    const auto *stdout_text = own_string(result.out);
+    const auto *stderr_text = own_string(result.err);
+    if (!stdout_text || !stderr_text) {
+      set_error(error, "process.run: allocation failed");
+      return 0;
+    }
+    *exit_code = result.exit_code;
+    *out = stdout_text;
+    *err = stderr_text;
+    return 1;
+  } catch (...) {
+    set_error(error, "process.run: host operation failed");
+    return 0;
+  }
+}
 
 void *nyrt_nildata_v1_request(const char *operation, const char *source,
                               const char *argument, std::int64_t index) noexcept {
