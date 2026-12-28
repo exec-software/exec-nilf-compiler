@@ -343,6 +343,14 @@ public:
   // Monotonic, owner-thread counters. Their differences describe allocation
   // work during an instruction, including growth of older arrays.
   LiveAllocations liveAllocations() const { return live_allocations_; }
+  struct LiveHeap {
+    std::uint64_t bytes, objects;
+  };
+  // Owner thread only. Walk the heap once at a completed profile boundary.
+  // This observes logical payloads, including unswept blocks, without a GC.
+  LiveHeap liveHeap() const { return {profileHeapBytes(), heap_.size()}; }
+  // Reading a collection baseline must not trigger another heap walk.
+  std::uint64_t liveCollections() const { return total_collections_; }
   void beginLiveSession(bool profile = false) {
     live_generation_ = live_run_ = 1;
     live_allocations_ = {};
