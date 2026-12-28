@@ -306,6 +306,21 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/library_assertion_paths.py"
             --compiler $<TARGET_FILE:nilcompiler>)
     set_tests_properties(nil.library-assertion-paths PROPERTIES LABELS "tools;sdk;rc" TIMEOUT 60)
+    # The full framework supplies the sibling execution tools and nilstd.
+    if(CMAKE_PROJECT_NAME STREQUAL "NILFramework" AND NIL_ENABLE_LLVM AND
+       LLVM_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME nil.native-monotonic-clock
+            COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_monotonic_clock.py"
+                --compiler $<TARGET_FILE:nilcompiler>
+                --interpreter $<TARGET_FILE:nilinterpreter>
+                --assembler $<TARGET_FILE:nilassembler>
+                --linker $<TARGET_FILE:nillinker>
+                --runtime $<TARGET_FILE:nilruntime>
+                --stdlib "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src")
+        set_tests_properties(nil.native-monotonic-clock PROPERTIES
+            LABELS "native;runtime;stdlib" TIMEOUT 120)
+    endif()
     add_executable(ny_preprocessor_identity_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/preprocessor_identity_tests.cpp")
     target_link_libraries(ny_preprocessor_identity_tests PRIVATE nilcompiler_core)
