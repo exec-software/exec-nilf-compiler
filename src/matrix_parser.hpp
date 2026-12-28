@@ -64,6 +64,24 @@ struct parser_options {
   bool enable_preprocessor = true;
   ny::preprocessor_options preproc_options;
   ny::inline_hive_loader load_inline_hive;
+  // Set before construction for untrusted interactive input: unlike a page,
+  // a submission is bounded before the constructor starts lexing it.
+  bool submission = false;
+  // Existing immutable session names, in their original NIL spelling.
+  std::vector<std::string> external_names;
+};
+
+inline constexpr std::size_t submission_source_limit = 64 * 1024;
+inline constexpr std::size_t submission_token_limit = 4096;
+inline constexpr std::size_t submission_depth_limit = 64;
+
+enum class submission_state { complete, incomplete, invalid };
+
+struct submission_parse_result {
+  submission_state state = submission_state::invalid;
+  std::shared_ptr<ny::ast_block_stmt> body;
+  ny::ast_expr_ptr value;
+  std::vector<matrix::diagnostic> diagnostics;
 };
 
 class parser {
@@ -72,6 +90,10 @@ public:
                   const parser_options &opts = parser_options());
 
   std::shared_ptr<ny::ast_program> parse_program();
+  // Parse ordinary Matrix statements and an optional final bare expression.
+  // No book/paragraph wrapper is inserted, so original source spans survive.
+  // On incomplete/invalid input no partial executable AST is returned.
+  submission_parse_result parse_submission();
 
   const std::vector<ny::diagnostic> &diagnostics() const { return diagnostics_; }
   // The same diagnostics with spans, codes and hints, for the renderer in
@@ -101,8 +123,23 @@ private:
   std::string processed_source_;
   ny::inline_hive_loader load_inline_hive_;
   bool original_spans_available_ = true;
+  std::vector<std::string> external_names_;
   std::optional<std::size_t> signature_cursor_, signature_blank_start_;
   bool recovered_signature_call_ = false;
+  std::size_t source_size_ = 0, submission_depth_ = 0;
+  bool submission_requested_ = false, parsing_submission_ = false;
+  bool lexical_incomplete_ = false, lexical_invalid_ = false;
+  std::vector<std::size_t> incomplete_tokens_;
+  struct submission_depth_guard {
+    parser &owner;
+    bool active;
+    explicit submission_depth_guard(parser &owner);
+    ~submission_depth_guard();
+  };
+  void validate_integer_literals();
+  void submission_limit_error(const token &at, const char *message);
+  bool submission_statement_start();
+  bool submission_declaration_start() const;
 
   // Folded lookup key -> the NIL symbol fixed by the DECLARATION site.
   // References fold against this, which is what makes 'READ-SENSOR',

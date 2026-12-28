@@ -4,7 +4,17 @@ Compile Ny and Matrix programs into NIL bytecode and native code.
 
 The shared compiler core, virtual machine, hosted runtime and language front ends are built together. LLVM enables the native backend.
 
+Use `nilcompiler --matrix-shell` for an interactive Matrix session.
+The compiler can also check or evaluate one bounded submission from a
+file or standard input.
+
+```sh
+printf '40 plus 2\n' | nilcompiler --evaluate-submission -
+```
+
 ## Component references
+
+- [Hosted Matrix submissions and sessions](docs/design/NIL-0196-matrix-sessions.md)
 
 - [Engineering notes](notebook/README.md)
 - [Inspectable executable context](docs/advanced/executable-context.md)
@@ -19,7 +29,7 @@ The shared compiler core, virtual machine, hosted runtime and language front end
 
 ## Source package
 
-[NIL Framework](https://github.com/exec-software/exec-nil-framework) mounts this
+[NIL Framework](https://github.com/exec-software/exec-nilf) mounts this
 unit at `nilcompiler`. The [Execute project](djinn.nilf-compiler.nildata) and
 [version](version) identify the source archive independently of SDK releases.
 
