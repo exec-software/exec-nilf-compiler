@@ -68,6 +68,25 @@ std::string validate(std::string_view pattern);
 result search(std::string_view pattern, std::string_view input,
               std::int64_t start = 0, bool full = false);
 
+// Bounded LF-separated input search. Offsets and lengths describe the
+// entire matching line as byte ranges into the original input. A final LF
+// starts an empty line. ASCII case folding is opt-in. The caller can share the
+// step budget across successive inputs, for example across multiple files.
+struct line_span {
+  std::size_t number;
+  std::size_t start;
+  std::size_t length;
+};
+struct line_result {
+  status code = status::no_match;
+  std::vector<line_span> lines;
+  bool truncated = false;
+  std::string error;
+};
+line_result search_lines(std::string_view pattern, std::string_view input,
+                         bool ignore_ascii_case, std::size_t maximum_matches,
+                         std::size_t &remaining_steps);
+
 // Names are case-sensitive ASCII identifiers. -1 means absent or invalid.
 std::int64_t group_index(std::string_view pattern, std::string_view name);
 

@@ -1162,6 +1162,7 @@ struct ast_if_expr : public ast_expr {
 struct ast_call_expr : public ast_expr {
   bool checked_preconditions = false;
   // Compiler-owned operations; ordinary user calls never acquire this proof.
+  bool matrix_counted_range = false;
   std::optional<std::string> checked_any_type_test;
   std::string ownership_operation;
   std::optional<std::string> parallel_worker;
@@ -1322,6 +1323,7 @@ enum class ast_pattern_kind {
 
 struct ast_pattern {
   ast_pattern_kind kind = ast_pattern_kind::wildcard_pattern;
+  bool explicit_binding = false; // An explicit payload binding such as Matrix holding.
   std::string name; // variable/constructor name; '_' indicates wildcard
   std::string literal_value; // if literal pattern
   // Preserve lexical identity: quoted "12" and "true" are text, not scalars.

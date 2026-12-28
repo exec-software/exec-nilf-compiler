@@ -2617,7 +2617,7 @@ void type_checker::bind_pattern_to_type(ast_pattern &pattern,
     // treat it as a unit-variant match rather than a variable binding.
     // Without this guard, `none ->` in a match arm would shadow the global
     // `none` enum variant with a local variable typed as the matched value.
-    {
+    if (!pattern.explicit_binding) {
       const symbol *existing = symbols_.lookup(pattern.name);
       if (existing && existing->type_name.has_value()) {
         const symbol *enum_type_sym = symbols_.lookup(*existing->type_name);
@@ -5169,7 +5169,8 @@ void type_checker::visit(ast_for_in_stmt &s) {
         call.callee->kind == ast_node_kind::identifier_expr_node) {
       const auto &callee_id =
           static_cast<const ast_identifier_expr &>(*call.callee);
-      if (callee_id.name == "range" && !symbols_.lookup_non_global("range")) {
+      if (call.matrix_counted_range ||
+          (callee_id.name == "range" && !symbols_.lookup_non_global("range"))) {
         // range produces integer indices; choose i32 for now
         elem_type_name = std::optional<std::string>("i32");
       } else if (callee_id.name == "zip" && !symbols_.lookup_non_global("zip")) {
@@ -5995,6 +5996,18 @@ static callable_parameter_contract callable_parameters(
 
 void type_checker::visit(ast_call_expr &e) {
   e.checked_preconditions = false;
+  if (e.matrix_counted_range) {
+    // The parser supplies the counted repeat's bounds. The generated range
+    // has no source-level callee that can resolve to a lexical binding.
+    for (auto &argument : e.args) {
+      if (argument)
+        argument->accept(*this);
+    }
+    last_expr_type_ = resolve_type("range");
+    e.inferred_type = last_expr_type_->name;
+    return;
+  }
+
   // Dotted namespace syntax is the same static call as `module::function`.
   // Normalize only a proven namespace receiver, before any argument or method
   // checking; lexical object receivers retain their ordinary member path.
@@ -8652,6 +8665,25 @@ void type_checker::visit(ast_char_literal &e) {
   e.inferred_type = last_expr_type_->name;
 }
 
+// Use an already checked sibling arm as context for an empty array or
+// an unspecialized enum constructor. Compatibility is checked first. A
+// concrete layout must never change just because another arm came later.
+bool type_checker::refines_join_type(const type_info &current,
+                                     const type_info &candidate) {
+  if (current.name == candidate.name || candidate.name.find('<') == std::string::npos)
+    return false;
+  const auto next = parse_generic_type_string(candidate.name);
+  if (next.type_args.empty()) return false;
+  if (current.name == "array<any>")
+    return next.base_name == "array" && next.type_args.size() == 1 &&
+           next.type_args[0] != "any";
+  if (current.name != "any" && current.name != next.base_name)
+    return false;
+  const auto *owner = resolve_pattern_type_symbol(next.base_name);
+  return owner && owner->defining_node &&
+         owner->defining_node->kind == ast_node_kind::enum_decl_node;
+}
+
 void type_checker::visit(ast_match_expr &e) {
   const auto tuple_errors_before = diagnostics_.size();
   // 1. Evaluate target expression
@@ -8850,6 +8882,8 @@ void type_checker::visit(ast_match_expr &e) {
           add_error(e.line, "Match case types must be consistent. Expected '" +
                                 common_result_type->name + "', found '" +
                                 body_type.name + "'");
+        } else if (refines_join_type(*common_result_type, body_type)) {
+          common_result_type = body_type;
         }
       }
     }
@@ -11014,7 +11048,7 @@ void type_checker::visit(ast_if_expr &e) {
                           then_type->name + "' vs '" + else_type->name + "'");
     last_expr_type_ = type_unknown;
   } else {
-    last_expr_type_ = then_type;
+    last_expr_type_ = refines_join_type(*then_type, *else_type) ? else_type : then_type;
   }
 
   if (last_expr_type_)

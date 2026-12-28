@@ -1,6 +1,11 @@
 #include "nildata.hpp"
+#ifdef NIL_ENABLE_LIBYAML
+#include "nildata_yaml.hpp"
+#endif
 #include "../../common/strict_json.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <iterator>
 #include <stdexcept>
 #include <utility>
@@ -9,9 +14,16 @@ namespace nil::data {
 namespace {
 using nil::detail::json;
 
-void bounded(const std::string &value, const char *description) {
-  if (value.size() > max_bytes)
+struct JsonBudget {
+  std::size_t bytes = max_bytes;
+  std::size_t nodes = max_nodes;
+};
+
+void bounded(const std::string &value, const char *description, JsonBudget budget = {}) {
+  if (value.size() <= budget.bytes) return;
+  if (budget.bytes == max_bytes)
     throw std::runtime_error(std::string(description) + " exceeds 1 MiB");
+  throw std::runtime_error(std::string(description) + " exceeds the caller's JSON byte limit");
 }
 
 std::string trim(const std::string &text) {
@@ -34,29 +46,85 @@ bool decimal(const json &value) {
   return value.text.find_first_of(".eE") != std::string::npos;
 }
 
-void count_tree(const json &value, unsigned depth, std::size_t &nodes) {
+void count_tree(const json &value, unsigned depth, std::size_t &nodes, JsonBudget budget) {
   if (depth > max_depth) throw std::runtime_error("NILData nesting exceeds 32 levels");
-  if (++nodes > max_nodes) throw std::runtime_error("NILData exceeds 65536 values");
-  for (const auto &item : value.array) count_tree(item, depth + 1, nodes);
-  for (const auto &item : value.object) count_tree(item.second, depth + 1, nodes);
+  if (++nodes > budget.nodes) {
+    if (budget.nodes == max_nodes) throw std::runtime_error("NILData exceeds 65536 values");
+    throw std::runtime_error("NILData exceeds the bounded JSON node limit");
+  }
+  for (const auto &item : value.array) count_tree(item, depth + 1, nodes, budget);
+  for (const auto &item : value.object) count_tree(item.second, depth + 1, nodes, budget);
 }
 
-void validate_tree(const json &value) {
+void validate_tree(const json &value, JsonBudget budget = {}) {
   std::size_t nodes = 0;
-  count_tree(value, 0, nodes);
+  count_tree(value, 0, nodes, budget);
 }
 
-json parse_json(const std::string &source) {
-  bounded(source, "JSON input");
-  auto value = nil::detail::json_parser(source).parse();
-  validate_tree(value);
+json parse_json(const std::string &source, JsonBudget budget = {}) {
+  bounded(source, "JSON input", budget);
+  auto value = nil::detail::json_parser(source, budget.nodes).parse();
+  validate_tree(value, budget);
   return value;
 }
 
-std::string json_text(const json &value) {
-  validate_tree(value);
-  auto result = nil::detail::dump(value);
-  bounded(result, "JSON output");
+bool subtract_json_bytes(std::size_t &remaining, std::size_t bytes) {
+  if (bytes > remaining) return false;
+  remaining -= bytes;
+  return true;
+}
+
+bool count_quoted_bytes(std::size_t &remaining, const std::string &text) {
+  if (!subtract_json_bytes(remaining, 2) || !subtract_json_bytes(remaining, text.size()))
+    return false;
+  for (const unsigned char byte : text) {
+    if (byte < 32) {
+      if (!subtract_json_bytes(remaining, 5)) return false;
+    } else if (byte == '"' || byte == '\\') {
+      if (!subtract_json_bytes(remaining, 1)) return false;
+    }
+  }
+  return true;
+}
+
+bool count_json_bytes(std::size_t &remaining, const json &value) {
+  switch (value.type) {
+  case json::kind::null: return subtract_json_bytes(remaining, 4);
+  case json::kind::boolean: return subtract_json_bytes(remaining, value.boolean ? 4 : 5);
+  case json::kind::number: return subtract_json_bytes(remaining, value.text.size());
+  case json::kind::string: return count_quoted_bytes(remaining, value.text);
+  case json::kind::array:
+    if (!subtract_json_bytes(remaining, 2) ||
+        (!value.array.empty() && !subtract_json_bytes(remaining, value.array.size() - 1))) return false;
+    for (const auto &item : value.array)
+      if (!count_json_bytes(remaining, item)) return false;
+    return true;
+  case json::kind::object:
+    if (!subtract_json_bytes(remaining, 2) ||
+        (!value.object.empty() && !subtract_json_bytes(remaining, value.object.size() - 1)) ||
+        !subtract_json_bytes(remaining, value.object.size())) return false;
+    for (const auto &[key, item] : value.object)
+      if (!count_quoted_bytes(remaining, key) || !count_json_bytes(remaining, item)) return false;
+    return true;
+  }
+  throw std::runtime_error("invalid JSON kind");
+}
+
+std::string json_text(const json &value, JsonBudget budget = {}) {
+  validate_tree(value, budget);
+  if (budget.bytes == max_bytes) {
+    auto result = nil::detail::dump(value);
+    bounded(result, "JSON output", budget);
+    return result;
+  }
+  // Reserving the exact encoded size avoids a second buffer allocation when
+  // a large final string is followed by just a closing delimiter.
+  auto remaining = budget.bytes;
+  if (!count_json_bytes(remaining, value))
+    throw std::runtime_error("JSON output exceeds the caller's JSON byte limit");
+  std::string result;
+  result.reserve(budget.bytes - remaining);
+  nil::detail::append_json(result, value);
   return result;
 }
 
@@ -314,22 +382,105 @@ void require(const json &value, json::kind kind, const char *description) {
   if (value.type != kind) throw std::runtime_error(std::string("expected ") + description);
 }
 
-std::string extracted(const std::string &value) {
+std::string extracted(const std::string &value, JsonBudget budget = {}) {
   if (value.find('\0') != std::string::npos)
     throw std::runtime_error("text containing NUL cannot be extracted; use its JSON representation");
-  bounded(value, "extracted text");
+  bounded(value, "extracted text", budget);
   return value;
 }
 
-std::string perform(const std::string &operation, const std::string &source,
-                    const std::string &argument, std::int64_t index) {
-  bounded(source, "source");
-  bounded(argument, "argument");
+void validate_request(const std::string &operation, const std::string &source,
+                      const std::string &argument, JsonBudget budget) {
+  bounded(source, "source", budget);
+  bounded(argument, "argument", budget);
   bounded(operation, "operation");
   if (operation.find('\0') != std::string::npos || source.find('\0') != std::string::npos ||
       argument.find('\0') != std::string::npos)
     throw std::runtime_error("runtime input contains raw NUL; encode it as a JSON Unicode escape");
+}
+
+std::vector<std::string> array_items(const std::string &source, std::int64_t limit, JsonBudget budget) {
+  if (limit < 0) throw std::runtime_error("NILData array item limit must be nonnegative");
+  const auto value = parse_json(source, budget);
+  require(value, json::kind::array, "array");
+  const auto count = std::min<std::uint64_t>(value.array.size(), static_cast<std::uint64_t>(limit));
+  std::vector<std::string> result;
+  result.reserve(count + 2);
+  result.emplace_back(); // The first entry carries the error, as for scalar requests.
+  result.emplace_back(std::to_string(value.array.size()));
+  auto remaining = budget.bytes;
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &item = value.array[i];
+    const auto before = remaining;
+    if (!count_json_bytes(remaining, item)) {
+      if (budget.bytes == max_bytes) throw std::runtime_error("NILData array items exceed 1 MiB");
+      throw std::runtime_error("NILData array items exceed the caller's JSON byte limit");
+    }
+    std::string encoded;
+    encoded.reserve(before - remaining);
+    nil::detail::append_json(encoded, item);
+    result.emplace_back(std::move(encoded));
+  }
+  return result;
+}
+
+const char *json_kind(json::kind kind) {
+  switch (kind) {
+  case json::kind::null: return "null";
+  case json::kind::boolean: return "boolean";
+  case json::kind::number: return "number";
+  case json::kind::string: return "string";
+  case json::kind::array: return "array";
+  case json::kind::object: return "object";
+  }
+  throw std::runtime_error("invalid JSON kind");
+}
+
+std::vector<std::string> json_object_fields(const std::string &source, const std::string &argument,
+                                            std::int64_t fields_limit) {
+  constexpr std::size_t input_ceiling = 192 * 1024 * 1024;
+  constexpr std::int64_t field_ceiling = 4096;
+  std::size_t input_limit = 0;
+  const char *end = argument.data() + argument.size();
+  const auto converted = std::from_chars(argument.data(), end, input_limit);
+  if (converted.ec != std::errc{} || converted.ptr != end || input_limit == 0 ||
+      input_limit > input_ceiling || fields_limit < 0 || fields_limit > field_ceiling)
+    throw std::runtime_error("invalid JSON object extraction limits");
+  if (source.size() > input_limit) throw std::runtime_error("JSON source exceeds the caller's byte limit");
+  std::vector<nil::detail::json_object_field> fields;
+  try {
+    fields = nil::detail::json_parser(source, max_nodes).object_fields(static_cast<std::size_t>(fields_limit));
+  } catch (const std::runtime_error &error) {
+    // Keys in a parser diagnostic may contain private contents. Only expose static errors.
+    const std::string message = error.what();
+    if (message.rfind("JSON object field limit", 0) == 0) throw std::runtime_error("JSON object exceeds the caller's field limit");
+    if (message.rfind("JSON node limit", 0) == 0) throw std::runtime_error("JSON object exceeds the runtime node limit");
+    throw std::runtime_error("invalid JSON object");
+  }
+  std::vector<std::string> result;
+  result.reserve(1 + fields.size() * 3);
+  result.emplace_back();
+  for (auto &field : fields) {
+    if (field.name.find('\0') != std::string::npos ||
+        field.contents.find('\0') != std::string::npos)
+      throw std::runtime_error("JSON fields cannot contain NUL");
+    result.push_back(std::move(field.name));
+    result.emplace_back(json_kind(field.type));
+    result.push_back(std::move(field.contents));
+  }
+  return result;
+}
+
+std::string perform(const std::string &operation, const std::string &source,
+                    const std::string &argument, std::int64_t index, JsonBudget budget) {
   if (operation == "load") return to_json(source);
+  if (operation == "from_yaml") {
+#ifdef NIL_ENABLE_LIBYAML
+    return json_text(decode_yaml(source));
+#else
+    throw std::runtime_error("YAML support is unavailable in this NIL runtime");
+#endif
+  }
   if (operation == "legacy") return json_text(legacy_parser(source, false).parse());
   if (operation == "import_legacy_compiler" || operation == "legacy_compiler")
     return json_text(legacy_parser(source, true).parse());
@@ -338,10 +489,10 @@ std::string perform(const std::string &operation, const std::string &source,
   if (operation == "array") return "[]";
   if (operation == "string") {
     nil::detail::valid_utf8(argument);
-    return json_text(json::str(argument));
+    return json_text(json::str(argument), budget);
   }
   if (operation == "integer" || operation == "decimal" || operation == "flag") {
-    auto value = parse_json(argument);
+    auto value = parse_json(argument, budget);
     if (operation == "flag") {
       require(value, json::kind::boolean, "true or false");
       if (argument != "true" && argument != "false")
@@ -353,10 +504,10 @@ std::string perform(const std::string &operation, const std::string &source,
         throw std::runtime_error(operation == "decimal" ? "decimal requires a fraction or exponent" : "integer cannot contain a fraction or exponent");
       if (argument != value.text) throw std::runtime_error("number constructor requires one exact number lexeme");
     }
-    return json_text(value);
+    return json_text(value, budget);
   }
-  auto value = parse_json(source);
-  if (operation == "from_json" || operation == "to_json") return json_text(value);
+  auto value = parse_json(source, budget);
+  if (operation == "from_json" || operation == "to_json") return json_text(value, budget);
   if (operation == "dump") return data_text(value);
   if (operation == "kind") {
     switch (value.type) {
@@ -368,7 +519,7 @@ std::string perform(const std::string &operation, const std::string &source,
     case json::kind::object: return "object";
     }
   }
-  if (operation == "text") { require(value, json::kind::string, "text"); return extracted(value.text); }
+  if (operation == "text") { require(value, json::kind::string, "text"); return extracted(value.text, budget); }
   if (operation == "number") { require(value, json::kind::number, "number"); return value.text; }
   if (operation == "boolean") { require(value, json::kind::boolean, "boolean"); return value.boolean ? "true" : "false"; }
   if (operation == "size") {
@@ -376,30 +527,57 @@ std::string perform(const std::string &operation, const std::string &source,
     require(value, json::kind::object, "array or object");
     return std::to_string(value.object.size());
   }
-  if (operation == "get" || operation == "has" || operation == "erase_key") {
+  if (operation == "get" || operation == "optional_get" || operation == "has" || operation == "erase_key") {
     require(value, json::kind::object, "object");
     nil::detail::valid_utf8(argument);
     const auto found = value.object.find(argument);
     if (operation == "erase_key") {
       if (found != value.object.end()) value.object.erase(found);
-      return json_text(value);
+      return json_text(value, budget);
     }
     if (operation == "has") return found == value.object.end() ? "false" : "true";
-    if (found == value.object.end()) throw std::runtime_error("missing object member " + nil::detail::quote(argument));
-    return json_text(found->second);
+    if (found == value.object.end()) {
+      if (operation == "optional_get") return "";
+      throw std::runtime_error("missing object member " + nil::detail::quote(argument));
+    }
+    return json_text(found->second, budget);
   }
-  if (operation == "at" || operation == "replace" || operation == "erase_at") {
+  if (operation == "at" || operation == "optional_at" || operation == "replace" || operation == "erase_at") {
     require(value, json::kind::array, "array");
+    if (index >= 0 && static_cast<std::uint64_t>(index) >= value.array.size() && operation == "optional_at") return "";
     if (index < 0 || static_cast<std::uint64_t>(index) >= value.array.size()) throw std::runtime_error("array index out of range");
     if (operation == "replace") {
-      value.array[static_cast<std::size_t>(index)] = parse_json(argument);
-      return json_text(value);
+      value.array[static_cast<std::size_t>(index)] = parse_json(argument, budget);
+      return json_text(value, budget);
     }
     if (operation == "erase_at") {
       value.array.erase(value.array.begin() + static_cast<std::size_t>(index));
-      return json_text(value);
+      return json_text(value, budget);
     }
-    return json_text(value.array[static_cast<std::size_t>(index)]);
+    return json_text(value.array[static_cast<std::size_t>(index)], budget);
+  }
+  if (operation == "array_find_object_by_text_fields") {
+    require(value, json::kind::array, "array");
+    if (index < 0) throw std::runtime_error("NILData array item limit must be nonnegative");
+    if (static_cast<std::uint64_t>(index) < value.array.size())
+      throw std::runtime_error("NILData array exceeds the caller's item limit");
+    const auto selectors = parse_json(argument, budget);
+    require(selectors, json::kind::object, "object of text selectors");
+    if (selectors.object.empty()) throw std::runtime_error("NILData text selectors must not be empty");
+    for (const auto &selector : selectors.object)
+      require(selector.second, json::kind::string, "text selector value");
+
+    for (const auto &item : value.array) {
+      if (item.type != json::kind::object) continue;
+      const auto matches = std::all_of(selectors.object.begin(), selectors.object.end(), [&](const auto &selector) {
+        const auto &[key, expected] = selector;
+        const auto field = item.object.find(key);
+        return field != item.object.end() && field->second.type == json::kind::string &&
+               field->second.text == expected.text;
+      });
+      if (matches) return json_text(item, budget);
+    }
+    return "";
   }
   if (operation == "key") {
     require(value, json::kind::object, "object");
@@ -408,19 +586,53 @@ std::string perform(const std::string &operation, const std::string &source,
   }
   if (operation == "set") {
     require(value, json::kind::object, "object");
-    auto pair = parse_json(argument);
+    auto pair = parse_json(argument, budget);
     require(pair, json::kind::array, "[key, value] pair");
     if (pair.array.size() != 2) throw std::runtime_error("set requires [key, value]");
     require(pair.array[0], json::kind::string, "text member name");
     value.object[pair.array[0].text] = std::move(pair.array[1]);
-    return json_text(value);
+    return json_text(value, budget);
+  }
+  if (operation == "set_fields") {
+    require(value, json::kind::object, "object");
+    auto fields = parse_json(argument, budget);
+    require(fields, json::kind::object, "object of replacement fields");
+    for (auto &[key, member] : fields.object)
+      value.object.insert_or_assign(key, std::move(member));
+    return json_text(value, budget);
   }
   if (operation == "append") {
     require(value, json::kind::array, "array");
-    value.array.push_back(parse_json(argument));
-    return json_text(value);
+    value.array.push_back(parse_json(argument, budget));
+    return json_text(value, budget);
   }
   throw std::runtime_error("unknown NILData operation");
+}
+
+// Scoped JSON operations use the existing typed runtime call so interpreted
+// and native programs retain the same ABI. Ordinary NILData operations still
+// use their original 1 MiB ceiling.
+JsonBudget bounded_json_operation(std::string &operation) {
+  constexpr char prefix[] = "bounded_json:";
+  constexpr std::size_t byte_ceiling = 96 * max_bytes;
+  constexpr std::size_t node_ceiling = 32 * max_nodes;
+  if (operation.rfind(prefix, 0) != 0) return {};
+  const auto offset = sizeof(prefix) - 1;
+  const auto separator = operation.find(':', offset);
+  std::size_t limit = 0;
+  if (separator == std::string::npos)
+    throw std::runtime_error("invalid bounded JSON operation");
+  const char *end = operation.data() + separator;
+  const auto converted = std::from_chars(operation.data() + offset, end, limit);
+  if (converted.ec != std::errc{} || converted.ptr != end || limit < 1 || limit > byte_ceiling)
+    throw std::runtime_error("invalid bounded JSON byte limit");
+  operation.erase(0, separator + 1);
+  if (operation != "from_json" && operation != "to_json" && operation != "string" && operation != "text" &&
+      operation != "kind" && operation != "size" && operation != "has" && operation != "get" && operation != "optional_get" &&
+      operation != "set" && operation != "set_fields" && operation != "erase_key" && operation != "append" && operation != "array_items" &&
+      operation != "array_find_object_by_text_fields" && operation != "optional_at" && operation != "replace")
+    throw std::runtime_error("unsupported bounded JSON operation");
+  return {limit, std::min(node_ceiling, ((limit + max_bytes - 1) / max_bytes) * max_nodes)};
 }
 
 std::string safe_error(const std::string &error) {
@@ -454,8 +666,14 @@ std::vector<std::string> request(const std::string &operation,
                                  const std::string &argument,
                                  std::int64_t index) {
   try {
-    auto result = perform(operation, source, argument, index);
-    bounded(result, "NILData result");
+    if (operation == "json_object_fields") return json_object_fields(source, argument, index);
+    bounded(operation, "operation");
+    auto action = operation;
+    const auto budget = bounded_json_operation(action);
+    validate_request(action, source, argument, budget);
+    if (action == "array_items") return array_items(source, index, budget);
+    auto result = perform(action, source, argument, index, budget);
+    bounded(result, "NILData result", budget);
     if (result.find('\0') != std::string::npos) throw std::runtime_error("NILData result contains NUL");
     return {"", std::move(result)};
   } catch (const std::exception &error) {

@@ -1,5 +1,6 @@
 #include "nil_loader.hpp"
 #include "builtin_call.hpp"
+#include "nil_inspection.hpp"
 #include "annotation_arguments.hpp"
 #include "nil_contract.hpp"
 #include "binding_reference.hpp"
@@ -401,6 +402,7 @@ void validate_instruction(Opcode opcode, const std::string &name,
       (arguments.front().empty() ||
        (arguments.size() == 2 &&
         !is_typed_global_storage_type(arguments[1]) &&
+        !is_scalar_array_global_storage_type(arguments[1]) &&
         !has_nominal_global_storage_syntax(arguments[1]))))
     throw std::runtime_error("NIL global access has an empty name or unsupported "
                              "storage type" + context);
@@ -1195,7 +1197,10 @@ nil_fault_analysis analyze_fault_body(const nil_function &function,
       state.stack.push_back(type); break;
     }
     case Opcode::STORE_GLOBAL:
-      if (args.size() == 2 && has_nominal_global_storage_syntax(args[1])) {
+      if (args.size() == 2 && is_scalar_array_global_storage_type(args[1])) {
+        if (state.stack.empty() || state.stack.back() != stack_type(args[1], module))
+          fail("array global store requires its exact proven element type", pc);
+      } else if (args.size() == 2 && has_nominal_global_storage_syntax(args[1])) {
         if (state.stack.empty() || state.stack.back() != stack_type(args[1], module))
           fail("aggregate global store requires its exact proven nominal type", pc);
       } else if (args.size() == 2 && args[1] == "anything") {
@@ -1985,11 +1990,19 @@ void validate_nil_fault_contract(const nil_module &module) {
 void validate_nil_class_provenance(const nil_module &module) {
   provenance_type_index types(module, true);
   std::unordered_set<std::string> related;
+  // A typed array global needs proven writes. Its element type does not
+  // make unrelated array parameters, return values or host calls nominal.
+  bool array_globals = false;
   for (const auto &function : module.functions)
     for (const auto &instruction : function.body)
       if ((instruction.opname == "LOAD_GLOBAL" || instruction.opname == "STORE_GLOBAL") &&
-          instruction.args.size() == 2 && has_nominal_global_storage_syntax(instruction.args[1])) {
+          instruction.args.size() == 2) {
         const auto &type = instruction.args[1];
+        if (is_scalar_array_global_storage_type(type)) {
+          array_globals = true;
+          continue;
+        }
+        if (!has_nominal_global_storage_syntax(type)) continue;
         types.validate_dynamic(type);
         const auto records = types.records.find(type);
         const auto enumerations = types.enumerations.find(type);
@@ -2135,7 +2148,7 @@ void validate_nil_class_provenance(const nil_module &module) {
     for (const auto &variant : enumeration.variants)
       binary32_operations = binary32_operations || contains_binary32_type(variant.associated_type);
   if (binary32_operations) related.insert("f32");
-  if (related.empty()) return;
+  if (related.empty() && !array_globals) return;
   bool changed = true;
   while (changed) {
     changed = false;
@@ -2175,6 +2188,9 @@ void validate_nil_class_provenance(const nil_module &module) {
       if (start != std::string::npos && related_type(parameter.substr(start))) relevant = true;
     }
     for (const auto &instruction : function.body) {
+      if (array_globals && (instruction.opname == "LOAD_GLOBAL" || instruction.opname == "STORE_GLOBAL") &&
+          instruction.args.size() == 2 && is_scalar_array_global_storage_type(instruction.args[1]))
+        relevant = true;
       if (instruction.opname == "CLASS_UPCAST" || instruction.opname == "CALL_METHOD" ||
           instruction.opname == "REF_LOCAL" ||
           instruction.opname == "BOX_ANY" || instruction.opname == "UNBOX_ANY" || instruction.opname == "IS_ANY_TYPE") relevant = true;
@@ -2264,8 +2280,9 @@ static void attach_class_metadata(std::vector<Instruction> &program, nil_module 
       const nil_instruction call{"INTEROP_CALL", instruction.args, instruction.line};
       checked_conversion::validate_instruction(metadata, call);
     } else if ((instruction.op == Opcode::LOAD_GLOBAL || instruction.op == Opcode::STORE_GLOBAL) &&
-               instruction.args.size() == 2 && has_nominal_global_storage_syntax(instruction.args[1]))
-      throw std::runtime_error("Nominal global instructions require a declared function");
+               instruction.args.size() == 2 && (has_nominal_global_storage_syntax(instruction.args[1]) ||
+                                               is_scalar_array_global_storage_type(instruction.args[1])))
+      throw std::runtime_error("Aggregate global instructions require a declared function");
     else if (((instruction.op == Opcode::NEW_VARIANT && instruction.args.size() == 4) &&
               class_sensitive_type(instruction.args[2], metadata)) ||
              ((instruction.op == Opcode::IS_VARIANT || instruction.op == Opcode::UNWRAP_VARIANT) &&
@@ -2283,6 +2300,8 @@ static void attach_class_metadata(std::vector<Instruction> &program, nil_module 
   if (!program.empty() && (!metadata.classes.empty() || !metadata.structs.empty() ||
                            !metadata.enums.empty() || std::any_of(program.begin(), program.end(), [](const auto &instruction) {
                              return instruction.op == Opcode::BOX_ANY || instruction.op == Opcode::UNBOX_ANY || instruction.op == Opcode::IS_ANY_TYPE ||
+                                 ((instruction.op == Opcode::LOAD_GLOBAL || instruction.op == Opcode::STORE_GLOBAL) &&
+                                  instruction.args.size() == 2 && is_scalar_array_global_storage_type(instruction.args[1])) ||
                                  contains_binary32_type(instruction.function_return_type) ||
                                  std::any_of(instruction.function_parameter_types.begin(), instruction.function_parameter_types.end(), contains_binary32_type) ||
                                  std::any_of(instruction.args.begin(), instruction.args.end(), contains_binary32_type);
@@ -2297,7 +2316,8 @@ void validate_nil_class_contract(const std::vector<Instruction> &program) {
   if (!metadata) {
     for (const auto &instruction : program)
       if (((instruction.op == Opcode::LOAD_GLOBAL || instruction.op == Opcode::STORE_GLOBAL) &&
-           instruction.args.size() == 2 && has_nominal_global_storage_syntax(instruction.args[1])) ||
+           instruction.args.size() == 2 && (has_nominal_global_storage_syntax(instruction.args[1]) ||
+                                              is_scalar_array_global_storage_type(instruction.args[1]))) ||
           instruction.op == Opcode::CLASS_UPCAST || instruction.op == Opcode::CALL_METHOD ||
           instruction.op == Opcode::BOX_ANY || instruction.op == Opcode::UNBOX_ANY || instruction.op == Opcode::IS_ANY_TYPE)
         throw std::runtime_error("NIL class/anything instructions require explicit module metadata");
@@ -3922,40 +3942,93 @@ parseBinaryProgram(std::istream &is,
   return program;
 }
 
-std::unique_ptr<nil_module> parseBinaryNilModule(std::istream &is) {
+static nil_library_metadata read_library_interface(binary_cursor &section) {
+  nil_library_metadata result;
+  const auto source_count = section.u32("source count");
+  validate_count(source_count, max_embedded_source_count, "source count");
+  std::unordered_set<std::string> source_paths;
+  for (std::uint32_t i = 0; i < source_count; ++i) {
+    nil_library_source source{section.string("source path"),
+                              section.string("source contents")};
+    const std::filesystem::path path(source.path);
+    // Binary Hivemind sources use NUL as a structural delimiter. Names
+    // and embedded text sources retain the original NUL prohibition.
+    auto suffix = path.extension().string();
+    for (char &c : suffix)
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    if (source.path.empty() ||
+        source.path.find('\0') != std::string::npos ||
+        source.path.find("//") != std::string::npos ||
+        source.path.back() == '/' || path.is_absolute() ||
+        path.has_root_path() ||
+        source.path.find('\\') != std::string::npos ||
+        std::find(path.begin(), path.end(), std::filesystem::path(".")) !=
+            path.end() ||
+        std::find(path.begin(), path.end(), std::filesystem::path("..")) !=
+            path.end() ||
+        (suffix != ".hvb" && source.contents.find('\0') != std::string::npos) ||
+        !source_paths.insert(source.path).second) {
+      throw std::runtime_error("NIL library contains an unsafe source entry");
+    }
+    result.sources.push_back(std::move(source));
+  }
+  const auto dependency_count = section.u32("dependency count");
+  validate_count(dependency_count, max_function_count,
+                 "dependency count");
+  std::unordered_set<std::string> dependencies;
+  for (std::uint32_t i = 0; i < dependency_count; ++i) {
+    std::string dependency = section.string("dependency name");
+    if (dependency.empty() || !dependencies.insert(dependency).second)
+      throw std::runtime_error(
+          "NIL library contains an invalid dependency entry");
+    result.dependencies.push_back(std::move(dependency));
+  }
+  require_section_consumed(section, "source interface");
+  return result;
+}
+
+static std::unique_ptr<nil_module> parse_structured_binary_nil(
+    std::istream &is, bool inspection, std::uint32_t &version,
+    std::uint32_t &flags) {
   const auto bytes = read_binary_bytes(is);
   if (bytes.size() < 16)
     throw std::runtime_error("Truncated binary NIL header");
-  if (std::memcmp(bytes.data(), "NIL\0", 4) != 0) {
+  if (std::memcmp(bytes.data(), "NIL\0", 4) != 0 &&
+      (!inspection || std::memcmp(bytes.data(), "MIL\0", 4) != 0)) {
     throw std::runtime_error(
         "Native assembly requires current compiler-emitted NIL binary magic");
   }
 
   binary_cursor header(bytes, 4, bytes.size());
-  const std::uint32_t version = header.u32("version");
-  const std::uint32_t flags = header.u32("flags");
+  version = header.u32("version");
+  flags = header.u32("flags");
   const std::uint32_t section_count = header.u32("section count");
   // The type-annotation bit says how the type records are laid out; it does
   // not make an artifact a library, so it is masked off before the structural
   // rules. An unknown bit still refuses.
   const bool annotates_types = binary_nil_annotates_types(flags);
   const std::uint32_t structural_flags = flags & ~binary_nil_type_annotation_flag;
-  if ((version == library_binary_nil_version || version == class_binary_nil_version) &&
-      structural_flags == 1U) {
+  const bool library = (version == library_binary_nil_version ||
+                        version == class_binary_nil_version) && structural_flags == 1U;
+  if (library && !inspection) {
     throw std::runtime_error(
         "NIL v2 libraries cannot be assembled as executable objects");
   }
   if ((flags & ~binary_nil_known_flags) != 0U ||
       (version != executable_binary_nil_version &&
        version != legacy_executable_binary_nil_version && version != class_binary_nil_version &&
-       version != source_debug_binary_nil_version) || structural_flags != 0U) {
+       version != source_debug_binary_nil_version && !library) ||
+      (!library && structural_flags != 0U)) {
+    if (inspection)
+      throw std::runtime_error("Unsupported binary NIL version or flags");
     throw std::runtime_error("Native assembly requires a binary NIL executable "
                              "(version 1 or 3, flags 0)");
   }
-  if (section_count != (version == source_debug_binary_nil_version ? 7U : version == class_binary_nil_version ? 6U : 5U)) {
-    throw std::runtime_error(
-        "Binary NIL executable must contain exactly five sections");
-  }
+  const bool has_classes = version == class_binary_nil_version ||
+                           version == source_debug_binary_nil_version;
+  const bool has_debug = version == source_debug_binary_nil_version;
+  if (section_count != 5U + unsigned(library) + unsigned(has_classes) + unsigned(has_debug))
+    throw std::runtime_error("Unexpected binary NIL section count");
 
   struct SectionEntry {
     std::uint32_t type;
@@ -3970,8 +4043,8 @@ std::unique_ptr<nil_module> parseBinaryNilModule(std::istream &is) {
                          header.u64("section offset"),
                          header.u64("section size")};
     if (section.type < 1U || (section.type > 5U &&
-        !((version == class_binary_nil_version || version == source_debug_binary_nil_version) && section.type == 7U) &&
-        !(version == source_debug_binary_nil_version && section.type == 8U))) {
+        !(library && section.type == 6U) && !(has_classes && section.type == 7U) &&
+        !(has_debug && section.type == 8U))) {
       throw std::runtime_error("Unknown binary NIL section type " +
                                std::to_string(section.type));
     }
@@ -4033,7 +4106,8 @@ std::unique_ptr<nil_module> parseBinaryNilModule(std::istream &is) {
   };
 
   auto module = std::make_unique<nil_module>();
-  if (version == class_binary_nil_version || version == source_debug_binary_nil_version) {
+  module->is_library = library;
+  if (has_classes) {
     auto section = cursor_for(7U);
     read_class_metadata(section, *module, version == source_debug_binary_nil_version,
                         annotates_types);
@@ -4166,6 +4240,15 @@ std::unique_ptr<nil_module> parseBinaryNilModule(std::istream &is) {
       module->tests.push_back(section.string("test name"));
     require_section_consumed(section, "module");
   }
+  if (library) {
+    auto section = cursor_for(6U);
+    auto interface = read_library_interface(section);
+    if (module->module_name.empty() || interface.sources.empty())
+      throw std::runtime_error("NIL library metadata is incomplete");
+    module->dependencies = std::move(interface.dependencies);
+    for (auto &source : interface.sources)
+      module->embedded_sources.push_back({std::move(source.path), std::move(source.contents)});
+  }
   checked_conversion::validate_module(*module);
   validate_global_storage_contract(*module);
   validate_nil_fault_contract(*module);
@@ -4173,6 +4256,17 @@ std::unique_ptr<nil_module> parseBinaryNilModule(std::istream &is) {
   validate_nil_parallel_contract(*module);
   validate_nil_owned_contract(*module);
   return module;
+}
+
+std::unique_ptr<nil_module> parseBinaryNilModule(std::istream &is) {
+  std::uint32_t version, flags;
+  return parse_structured_binary_nil(is, false, version, flags);
+}
+
+std::unique_ptr<nil_module> parseBinaryNilInspection(std::istream &is,
+                                                    std::uint32_t &version,
+                                                    std::uint32_t &flags) {
+  return parse_structured_binary_nil(is, true, version, flags);
 }
 
 nil_library_metadata parseBinaryLibraryMetadata(std::istream &is, std::string *content_digest) {
@@ -4235,46 +4329,9 @@ nil_library_metadata parseBinaryLibraryMetadata(std::istream &is, std::string *c
         (void)section.string("test name");
       require_section_consumed(section, "module");
     } else if (entry.type == 6U) {
-      const auto source_count = section.u32("source count");
-      validate_count(source_count, max_embedded_source_count, "source count");
-      std::unordered_set<std::string> source_paths;
-      for (std::uint32_t i = 0; i < source_count; ++i) {
-        nil_library_source source{section.string("source path"),
-                                  section.string("source contents")};
-        const std::filesystem::path path(source.path);
-        // Binary Hivemind sources use NUL as a structural delimiter. Names
-        // and embedded text sources retain the original NUL prohibition.
-        auto suffix = path.extension().string();
-        for (char &c : suffix)
-          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        if (source.path.empty() ||
-            source.path.find('\0') != std::string::npos ||
-            source.path.find("//") != std::string::npos ||
-            source.path.back() == '/' || path.is_absolute() ||
-            path.has_root_path() ||
-            source.path.find('\\') != std::string::npos ||
-            std::find(path.begin(), path.end(), std::filesystem::path(".")) !=
-                path.end() ||
-            std::find(path.begin(), path.end(), std::filesystem::path("..")) !=
-                path.end() ||
-            (suffix != ".hvb" && source.contents.find('\0') != std::string::npos) ||
-            !source_paths.insert(source.path).second) {
-          throw std::runtime_error("NIL library contains an unsafe source entry");
-        }
-        result.sources.push_back(std::move(source));
-      }
-      const auto dependency_count = section.u32("dependency count");
-      validate_count(dependency_count, max_function_count,
-                     "dependency count");
-      std::unordered_set<std::string> dependencies;
-      for (std::uint32_t i = 0; i < dependency_count; ++i) {
-        std::string dependency = section.string("dependency name");
-        if (dependency.empty() || !dependencies.insert(dependency).second)
-          throw std::runtime_error(
-              "NIL library contains an invalid dependency entry");
-        result.dependencies.push_back(std::move(dependency));
-      }
-      require_section_consumed(section, "source interface");
+      auto interface = read_library_interface(section);
+      result.sources = std::move(interface.sources);
+      result.dependencies = std::move(interface.dependencies);
     }
   }
   if (result.module_name.empty() || result.sources.empty())

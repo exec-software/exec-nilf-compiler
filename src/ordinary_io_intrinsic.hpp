@@ -58,6 +58,9 @@ inline std::optional<Contract> intrinsic(const std::string &name) {
       name == "file.is_private_regular_file" ||
       name == "file.is_private_directory")
     return Contract{{"text"}, "bool", Output::result};
+  // This pure byte operation shares the existing checked scalar-array ABI.
+  if (name == "bytes.xor_repeating")
+    return Contract{{"array<u8>", "array<u8>", "array<u8>"}, "array<u8>", Output::result};
   if (name == "checksum.sha256_hex")
     return Contract{{"array<u8>"}, "text", Output::result};
   if (name == "environment.get") return Contract{{"text"}, "text", Output::option};

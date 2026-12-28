@@ -18,8 +18,10 @@ std::string normalize(const std::string &source);
 std::string import_legacy(const std::string &source, bool compiler_dialect = false);
 
 // Values cross the runtime boundary as validated JSON, never native addresses.
-// The result is {error, payload}; only one entry is nonempty, except that an
-// extracted empty string/key is a successful empty payload.
+// The result is {error, payload} for scalar requests. On success, array_items
+// instead returns an empty error entry, the total array length in decimal,
+// and zero or more encoded values. json_object_fields returns an empty error
+// entry followed by name, kind, and contents triplets. Empty fields are valid.
 std::vector<std::string> request(const std::string &operation,
                                  const std::string &source,
                                  const std::string &argument,

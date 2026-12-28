@@ -22,15 +22,20 @@
 #include "display_runtime.hpp"
 #include "memory_profile.hpp"
 #include "secure_file_io.hpp"
+#include "rooted_file_stage.hpp"
 
 namespace ny {
 
 namespace net_support {
 struct AsyncResolution;
+struct LocalSocketPath;
+struct VerifiedOutputPipe;
 }
 
-namespace tls_support { struct Session; }
+namespace tls_support { struct Session; struct ServerContext; }
 namespace keyring_support { struct Operation; }
+namespace desktop_inhibit { struct Lease; }
+namespace process_support { struct Detached; struct Job; struct LoggedDetached; }
 
 class UncaughtFault : public std::runtime_error {
 public:
@@ -581,6 +586,7 @@ private:
   std::vector<Instruction> program_;
   std::shared_ptr<const nil_module> class_metadata_;
   std::unordered_map<std::string, bool> provenance_type_cache_;
+  std::unordered_map<std::string, bool> ordinary_io_result_schemas_;
   std::unordered_map<std::string, Value> constants_;
   // A simple call frame description stored on the call stack. It keeps the
   // return program-counter and the local variable map for the function.
@@ -735,8 +741,16 @@ private:
   std::unordered_map<int64_t, FileHandle> file_handles_;
   int64_t next_file_handle_ = 1;
   detail::FileLockRegistry file_locks_;
+  detail::RootedFileStageRegistry rooted_file_stages_;
   std::unordered_map<int64_t, std::shared_ptr<keyring_support::Operation>> keyring_operations_;
   void cancelKeyringOperations() noexcept;
+  std::unordered_map<int64_t, std::shared_ptr<desktop_inhibit::Lease>> desktop_inhibitors_;
+  void releaseDesktopInhibitors() noexcept;
+  std::unordered_map<int64_t, std::shared_ptr<process_support::Job>> process_jobs_;
+  std::unordered_map<int64_t, std::shared_ptr<process_support::Detached>> detached_processes_;
+  std::unordered_map<int64_t, std::shared_ptr<process_support::LoggedDetached>> logged_detached_processes_;
+  int64_t next_process_job_ = 1;
+  void cancelProcesses() noexcept;
 
   // A directory is read once into a snapshot the program then indexes. Reading
   // it again per call would race the filesystem -- an entry created between
@@ -772,8 +786,12 @@ private:
     bool listening = false;
     bool connecting = false;
     std::shared_ptr<tls_support::Session> tls;
+    std::shared_ptr<net_support::LocalSocketPath> local_path;
+    std::shared_ptr<tls_support::ServerContext> tls_server;
+    bool verified_unix_peer = false;
   };
   std::unordered_map<int64_t, SocketHandle> socket_handles_;
+  std::unordered_map<int64_t, std::shared_ptr<net_support::VerifiedOutputPipe>> output_pipes_;
   int64_t next_socket_handle_ = 1;
   // Resolver handles use the same monotonic token source as sockets.
   std::unordered_map<int64_t, std::shared_ptr<net_support::AsyncResolution>> resolutions_;
@@ -830,6 +848,7 @@ private:
   void executeInstruction(const Instruction &instr);
   Value popStack();
   void pushStack(const Value &val);
+  void pushStack(Value &&val);
   size_t availableStackValues() const;
   void requireStackValues(size_t count, const std::string &operation) const;
   void validateInstructionLocation() const;
@@ -847,7 +866,7 @@ private:
 
   // Helpers to get/set locals in the current frame.
   bool hasLocal(const std::string &name) const;
-  void setLocal(const std::string &name, const Value &v);
+  void setLocal(const std::string &name, Value value);
   Value getLocal(const std::string &name) const;
 
   // Call/return helpers

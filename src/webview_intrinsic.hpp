@@ -16,9 +16,20 @@ inline std::optional<Intrinsic> intrinsic(const std::string &name) {
   value.operation = name.substr(11);
   const auto &op = value.operation;
   if (op == "configure") value.parameters = {"text"};
+  else if (op == "disable_graphics_acceleration") value.parameters = {};
   else if (op == "window") value.parameters = {"text", "i64", "i64"};
   else if (op == "browser") { value.parameters = {"i64", "i64"}; value.output = Output::text; }
-  else if (op == "navigate" || op == "load_html" || op == "evaluate_function" || op == "event_number")
+  else if (op == "select_file") value.parameters = {"i64", "text", "text"};
+  else if (op == "save_file") value.parameters = {"i64", "text", "text", "text"};
+  else if (op == "window_bounds") { value.parameters = {"i64", "i64", "i64", "i64", "i64"}; value.output = Output::text; }
+  else if (op == "set_minimum_window_size") value.parameters = {"i64", "i64", "i64"};
+  else if (op == "tray") value.parameters = {"i64", "i64", "text"};
+  else if (op == "microphone" || op == "configure_inspector" || op == "clipboard") value.parameters = {"i64", "i64", "text"};
+  else if (op == "preview" || op == "screenshot" || op == "named_screenshot") { value.parameters = {"i64", "i64", "text"}; value.output = Output::text; }
+  else if (op == "spelling_words") { value.parameters = {"i64", "i64", "text"}; value.output = Output::text; }
+  else if (op == "window_control" || op == "configure_modal") value.parameters = {"i64", "i64"};
+  else if (op == "navigate" || op == "load_html" || op == "evaluate_function" ||
+           op == "select_folder" || op == "configure_chrome" || op == "configure_spelling" || op == "event_number")
     value.parameters = {"i64", "text"};
   else if (op == "event_text") { value.parameters = {"i64", "text"}; value.output = Output::text; }
   else if (op == "mount" || op == "show" || op == "poll" || op == "release_event" || op == "close")

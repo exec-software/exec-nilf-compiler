@@ -12,6 +12,7 @@
 #include "diagnostics.hpp"
 #include "dynamic_type.hpp"
 #include "nil_contract.hpp"
+#include "time_support.hpp"
 #include "numeric_literal.hpp"
 #include "scalar_text.hpp"
 #include "ownership_check.hpp"
@@ -2367,7 +2368,8 @@ public:
           // loops. If this `for` contains tuple-unpacking variables (e.g., `for
           // (a, b) in ...`) we fall back to iterator-based codegen so tuple
           // unpacking can be handled.
-          if (callee_id.name == "range" && !scope.bindings.count("range") &&
+          if ((call.matrix_counted_range ||
+               (callee_id.name == "range" && !scope.bindings.count("range"))) &&
               call.args.size() == 2 &&
               for_s.variables.size() == 1) {
             // range(start, end) -> index loop from start to end
@@ -2507,13 +2509,22 @@ public:
         }
       }
 
+      const std::string iterable_type =
+          for_s.iterable ? unambiguous_expression_type(*for_s.iterable) : "";
+      const auto iterable_shape = parse_generic_type_name(iterable_type);
+      const auto vector_element =
+          iterable_shape && iterable_shape->base_name == "nil::std::collections::vec" &&
+                  iterable_shape->type_args.size() == 1
+              ? std::optional(iterable_shape->type_args.front())
+              : std::nullopt;
+
       // Typed arrays use the same index-based lowering for names, literals,
       // calls, and member expressions. Evaluate the array once before binding
       // loop variables, so side effects and a binding that shadows its source
       // cannot change which container the loop traverses. Other containers
       // retain their existing named-local optimization.
-      if (!handled && for_s.iterable) {
-        std::string var_type = unambiguous_expression_type(*for_s.iterable);
+      if (!handled && !vector_element && for_s.iterable) {
+        std::string var_type = iterable_type;
         std::string container_local;
         const bool named = for_s.iterable->kind == ast_node_kind::identifier_expr_node;
         if (named) {
@@ -2719,20 +2730,33 @@ public:
       }
 
       if (!handled) {
-        // Fallback: iterator protocol via ritual intrinsics:
-        // iter = __ritual_iter(iterable)
-        // loop:
-        //    opt = __ritual_next(iter)
-        //    if opt.@ritual_is_done -> break
-        //    var = opt.@ritual_value()
-        //    ... body ...
-        // Note: We will model these as calls and store locals.
+        // Std vectors are structs with a typed iterator. The legacy ritual
+        // iterator operates on raw runtime collections.
+        const auto call_iterator_method = [&](const std::string &local,
+                                              const std::string &receiver_type,
+                                              const std::string &method) {
+          auto receiver = std::make_shared<ast_identifier_expr>(local, for_s.line);
+          receiver->inferred_type = receiver_type;
+          auto member = std::make_shared<ast_member_access_expr>(receiver, method, for_s.line);
+          const ast_call_expr call(member, {}, {}, for_s.line);
+          emit_expr(call);
+        };
+        const std::string iterator_type = vector_element
+            ? "nil::std::collections::vec_iterator<" + *vector_element + ">" : "";
+        const std::optional<std::string> option_type = vector_element
+            ? std::optional("option<" + *vector_element + ">") : std::nullopt;
         std::string tmp_iter = new_temp("iter");
         std::string tmp_opt = new_temp("opt");
-        // create iterator
-        // evaluate iterable and call ritual_iter
         emit_expr(*for_s.iterable);
-        push_instr("CALL", {"__ritual_iter", "1"}, for_s.line); // returns iter
+        if (vector_element) {
+          const auto vector = new_temp("vector");
+          declare_local(vector, iterable_type);
+          push_instr("STORE_LOCAL", {vector}, for_s.line);
+          call_iterator_method(vector, iterable_type, "iter");
+          declare_local(tmp_iter, iterator_type);
+        } else {
+          push_instr("CALL", {"__ritual_iter", "1"}, for_s.line);
+        }
         push_instr("STORE_LOCAL", {tmp_iter}, for_s.line);
 
         std::string start = new_label("L_iter_start");
@@ -2740,22 +2764,26 @@ public:
 
         push_instr("LABEL", {start}, for_s.line);
 
-        // opt = __ritual_next(iter)
-        push_instr("LOAD_LOCAL", {tmp_iter}, for_s.line);
-        push_instr("CALL", {"__ritual_next", "1"}, for_s.line);
+        if (vector_element) {
+          call_iterator_method(tmp_iter, iterator_type, "next");
+        } else {
+          push_instr("LOAD_LOCAL", {tmp_iter}, for_s.line);
+          push_instr("CALL", {"__ritual_next", "1"}, for_s.line);
+        }
         push_instr("STORE_LOCAL", {tmp_opt}, for_s.line);
 
-        // is_done = __ritual_is_done(opt)
         push_instr("LOAD_LOCAL", {tmp_opt}, for_s.line);
-        push_instr("CALL", {"__ritual_is_done", "1"}, for_s.line);
-        // If true -> jump end
-        push_instr("JMP_IF", {end},
-                   for_s.line); // Note: assuming CALL returned boolean on
-                                // stack; we pop and check
+        if (vector_element)
+          emit_is_variant("option::none", option_type, for_s.line);
+        else
+          push_instr("CALL", {"__ritual_is_done", "1"}, for_s.line);
+        push_instr("JMP_IF", {end}, for_s.line);
 
-        // value = __ritual_value(opt)
         push_instr("LOAD_LOCAL", {tmp_opt}, for_s.line);
-        push_instr("CALL", {"__ritual_value", "1"}, for_s.line);
+        if (vector_element)
+          emit_unwrap_variant(1, "option::some", option_type, for_s.line);
+        else
+          push_instr("CALL", {"__ritual_value", "1"}, for_s.line);
 
         // If the loop uses a single target variable, store the result into it.
         // Otherwise, store the returned value into a temp and unpack tuple
@@ -2768,7 +2796,9 @@ public:
           // - zip(...) -> tuple<...> (compose parts from args)
           // - identifier -> check local_var_types for its element type
           std::string deduced_type = "any";
-          if (for_s.iterable &&
+          if (vector_element) {
+            deduced_type = *vector_element;
+          } else if (for_s.iterable &&
               for_s.iterable->kind == ast_node_kind::call_expr_node) {
             const auto &call =
                 static_cast<const ast_call_expr &>(*for_s.iterable);
@@ -2849,10 +2879,14 @@ public:
             push_instr("LOAD_LOCAL", {tmp_val}, for_s.line);
             const auto container = parse_generic_type_name(
                 substitute_nil_type_name(for_s.iterable->inferred_type.value_or(""), substitutions));
-            const auto element = container && container->base_name == "array" && !container->type_args.empty()
-                ? parse_generic_type_name(container->type_args.front()) : std::nullopt;
+            const std::optional<std::string> element_type = vector_element
+                ? vector_element
+                : container && container->base_name == "array" && !container->type_args.empty()
+                      ? std::optional(container->type_args.front()) : std::nullopt;
+            const auto element = element_type
+                ? parse_generic_type_name(*element_type) : std::nullopt;
             if (element && element->base_name == "tuple") {
-              cg_.materialize_struct_schema(container->type_args.front(), mod_, for_s.line);
+              cg_.materialize_struct_schema(*element_type, mod_, for_s.line);
               push_instr("GET_FIELD", {std::to_string(ii)}, for_s.line);
             } else {
               push_instr("PUSH_CONST", {std::to_string(ii)}, for_s.line);
@@ -2864,7 +2898,13 @@ public:
             // try to deduce tuple element parts from a zip(...) or known
             // container
             std::string deduced = "any";
-            if (for_s.iterable &&
+            if (vector_element && element && element->base_name == "tuple" &&
+                ii < element->type_args.size()) {
+              deduced = element->type_args[ii];
+            } else if (vector_element && element && element->base_name == "array" &&
+                       !element->type_args.empty()) {
+              deduced = element->type_args.front();
+            } else if (for_s.iterable &&
                 for_s.iterable->kind == ast_node_kind::call_expr_node) {
               const auto &call =
                   static_cast<const ast_call_expr &>(*for_s.iterable);
@@ -5036,7 +5076,8 @@ public:
               if (intrinsic_name_from_decl.rfind("regex.", 0) == 0 ||
                   intrinsic_name_from_decl.rfind("nildata.", 0) == 0) {
                 ret_type_str = canonical_nil_type_name(raw_ret);
-              } else if (is_declared_enum_type(cg_, raw_ret)) {
+              } else if (is_scalar_array_global_storage_type(canonical_nil_type_name(raw_ret)) ||
+                         is_declared_enum_type(cg_, raw_ret)) {
                 // Intrinsics return typed managed enum values. Their register
                 // width is not a substitute for the concrete generic identity.
                 ret_type_str = canonical_nil_type_name(raw_ret);
@@ -5509,8 +5550,11 @@ public:
       }
       std::string tmp_target = new_temp("match_target");
       std::string tmp_result = new_temp("match_result");
-      const auto result_type = match_e.inferred_type
-          ? match_e.inferred_type : contextual_type;
+      // An arm that constructs a generic variant may only know "any".
+      // Prefer the checked destination to emitting a variant without a schema.
+      const auto result_type = contextual_type && match_e.inferred_type == "any"
+          ? contextual_type
+          : match_e.inferred_type ? match_e.inferred_type : contextual_type;
       emit_expr(*match_e.target);
       push_instr("STORE_LOCAL", {tmp_target}, match_e.line);
       const std::optional<std::string> match_enum_type =
@@ -5940,7 +5984,8 @@ public:
       //        L_else: eval else_expr, L_end:
       const auto &ie = static_cast<const ast_if_expr &>(e);
       const std::string result_type = substitute_nil_type_name(
-          ie.inferred_type.value_or(contextual_type.value_or("")),
+          contextual_type && ie.inferred_type == "any"
+              ? *contextual_type : ie.inferred_type.value_or(contextual_type.value_or("")),
           substitutions);
       const auto emit_branch_value = [&](const ast_expr &branch) {
         emit_expr(branch, result_type.empty()
@@ -7457,7 +7502,8 @@ codegen::assemble_module(const ast_program &program,
                 intrinsic_name.rfind("display.v1.", 0) == 0 ||
                 intrinsic_name.rfind("webview.v1.", 0) == 0) {
               ret_type_str = canonical_nil_type_name(fn.return_type);
-            } else if (is_declared_enum_type(*this, fn.return_type)) {
+            } else if (is_scalar_array_global_storage_type(canonical_nil_type_name(fn.return_type)) ||
+                       is_declared_enum_type(*this, fn.return_type)) {
               ret_type_str = canonical_nil_type_name(fn.return_type);
             } else if (fn_decl.return_type.has_value()) {
               ret_type_str = *fn_decl.return_type;
@@ -7740,7 +7786,27 @@ codegen::assemble_module(const ast_program &program,
         if (annotation.args.has_value()) text += "(" + *annotation.args + ")";
         def.annotations.push_back(std::move(text));
       }
-      mod->enums.push_back(def);
+      const auto existing = std::find_if(
+          mod->enums.begin(), mod->enums.end(),
+          [&](const nil_enum_def &schema) { return schema.name == def.name; });
+      if (existing == mod->enums.end()) {
+        mod->enums.push_back(std::move(def));
+      } else {
+        // Different imported specializations can materialize the same checked
+        // enum. Binary library readers require one record for its identity.
+        const bool same_variants = std::equal(
+            existing->variants.begin(), existing->variants.end(),
+            def.variants.begin(), def.variants.end(),
+            [](const nil_enum_def::variant &left, const nil_enum_def::variant &right) {
+              return left.name == right.name &&
+                     left.associated_type == right.associated_type;
+            });
+        if (!same_variants || existing->annotations != def.annotations) {
+          reject_codegen_construct(enum_decl.line,
+                                   "conflicting schemas for enum '" + def.name + "'",
+                                   "use a distinct nominal enum name for each schema");
+        }
+      }
     } else if (decl->kind == ast_node_kind::import_decl_node) {
       // For now, ignore import declarations at codegen time (handled in
       // linker/resolver)
@@ -7848,7 +7914,16 @@ codegen::assemble_module(const ast_program &program,
     // types must share the exact schema key: String/text and spacing cannot
     // produce distinct native ABI identities for the same qualified enum.
     function.return_type = canonical_enum_signature(function.return_type);
-    for (const auto &instruction : function.body) {
+    for (auto &instruction : function.body) {
+      // Apply the managed provider signature to direct calls and generated
+      // wrappers alike. Leave the external shared-library ABI unchanged.
+      if (instruction.opname == "INTEROP_CALL" && instruction.args.size() >= 4 &&
+          instruction.args[0] == "std_time") {
+        if (const auto *result = time_support::calendar_result_type(instruction.args[1])) {
+          instruction.args[3] = result;
+          materialize_enum_signature(result, 0);
+        }
+      }
       if ((instruction.opname == "BOX_ANY" || instruction.opname == "UNBOX_ANY" ||
            instruction.opname == "IS_ANY_TYPE") && instruction.args.size() == 1)
         materialize_enum_signature(instruction.args.front(), 0);
@@ -7901,7 +7976,8 @@ codegen::assemble_module(const ast_program &program,
     if (!type)
       continue;
     auto storage_type = canonical_enum_signature(*type);
-    if (is_typed_global_storage_type(storage_type)) {
+    if (is_typed_global_storage_type(storage_type) ||
+        is_scalar_array_global_storage_type(storage_type)) {
       global_storage_types.emplace(storage, storage_type);
       continue;
     }
