@@ -5034,9 +5034,7 @@ void VM::executeInstruction(const Instruction &instr) {
       if (fn_name == "monotonic_milliseconds") {
         if (!args.empty())
           throw std::runtime_error("std_time.monotonic_milliseconds: expected no arguments");
-        const auto now = std::chrono::steady_clock::now().time_since_epoch();
-        pushStack(static_cast<std::int64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(now).count()));
+        pushStack(time_support::monotonic_ms());
         return;
       }
       if (const auto *calendar_type = time_support::calendar_result_type(fn_name)) {

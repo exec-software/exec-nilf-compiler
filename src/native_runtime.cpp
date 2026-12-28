@@ -1280,6 +1280,10 @@ std::int64_t nyrt_time_now_ms() noexcept {
   return ny::time_support::now_ms();
 }
 
+std::int64_t nyrt_time_monotonic_ms_v1() noexcept {
+  return ny::time_support::monotonic_ms();
+}
+
 void nyrt_sleep_ms(std::int64_t milliseconds) noexcept {
   try {
     ny::time_support::sleep_ms(milliseconds);
