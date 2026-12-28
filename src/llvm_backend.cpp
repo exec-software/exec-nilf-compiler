@@ -2504,7 +2504,8 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
       if (instr.args.empty() || instr.args.size() > 2 ||
           instr.args[0].empty() ||
           (instr.args.size() == 2 &&
-           !is_typed_global_storage_type(instr.args[1]))) {
+           !is_typed_global_storage_type(instr.args[1]) &&
+           !is_scalar_array_global_storage_type(instr.args[1]))) {
         std::cerr << "[NativeCodegen] invalid global storage metadata\n";
         return false;
       }
@@ -2531,6 +2532,10 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         continue;
 
       const auto &type = impl_->global_nil_types.at(name);
+      if (is_scalar_array_global_storage_type(type)) {
+        std::cerr << "[NativeCodegen] array globals are not supported by native compilation\n";
+        return false;
+      }
       llvm::Type *storage_type = type == "text" || type == "anything"
           ? static_cast<llvm::Type *>(llvm::PointerType::getUnqual(ctx))
           : native_floating_type(type) ? llvm::Type::getDoubleTy(ctx)
@@ -8507,6 +8512,10 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                     ? native_value_is_numeric_scalar(value) &&
                           value->getType()->isIntegerTy()
                     : !native_value_has_nominal_or_handle_semantics(value);
+        // An unread array still evaluates its initializer, like the legacy
+        // handle profile. No VM array handle can be read from native storage.
+        if (global == impl_->globals_map.end() && is_scalar_array_global_storage_type(type))
+          break;
         if (!valid && !type.empty()) {
           std::cerr << "[NativeCodegen] global '" << minstr.args[0]
                     << "' value does not match storage type '" << type << "'\n";
@@ -9997,18 +10006,36 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   };
   expose_runtime_symbol("nyrt_display_v1", &nyrt_display_v1);
   expose_runtime_symbol("nyrt_webview_v1_configure", &nyrt_webview_v1_configure);
+  expose_runtime_symbol("nyrt_webview_v1_disable_graphics_acceleration", &nyrt_webview_v1_disable_graphics_acceleration);
   expose_runtime_symbol("nyrt_webview_v1_window", &nyrt_webview_v1_window);
   expose_runtime_symbol("nyrt_webview_v1_mount", &nyrt_webview_v1_mount);
   expose_runtime_symbol("nyrt_webview_v1_browser", &nyrt_webview_v1_browser);
   expose_runtime_symbol("nyrt_webview_v1_show", &nyrt_webview_v1_show);
+  expose_runtime_symbol("nyrt_webview_v1_window_control", &nyrt_webview_v1_window_control);
+  expose_runtime_symbol("nyrt_webview_v1_configure_modal", &nyrt_webview_v1_configure_modal);
+  expose_runtime_symbol("nyrt_webview_v1_configure_chrome", &nyrt_webview_v1_configure_chrome);
+  expose_runtime_symbol("nyrt_webview_v1_configure_spelling", &nyrt_webview_v1_configure_spelling);
+  expose_runtime_symbol("nyrt_webview_v1_configure_inspector", &nyrt_webview_v1_configure_inspector);
   expose_runtime_symbol("nyrt_webview_v1_poll", &nyrt_webview_v1_poll);
   expose_runtime_symbol("nyrt_webview_v1_release_event", &nyrt_webview_v1_release_event);
   expose_runtime_symbol("nyrt_webview_v1_close", &nyrt_webview_v1_close);
   expose_runtime_symbol("nyrt_webview_v1_navigate", &nyrt_webview_v1_navigate);
   expose_runtime_symbol("nyrt_webview_v1_load_html", &nyrt_webview_v1_load_html);
   expose_runtime_symbol("nyrt_webview_v1_evaluate_function", &nyrt_webview_v1_evaluate_function);
+  expose_runtime_symbol("nyrt_webview_v1_select_folder", &nyrt_webview_v1_select_folder);
+  expose_runtime_symbol("nyrt_webview_v1_select_file", &nyrt_webview_v1_select_file);
+  expose_runtime_symbol("nyrt_webview_v1_save_file", &nyrt_webview_v1_save_file);
+  expose_runtime_symbol("nyrt_webview_v1_microphone", &nyrt_webview_v1_microphone);
   expose_runtime_symbol("nyrt_webview_v1_event_number", &nyrt_webview_v1_event_number);
   expose_runtime_symbol("nyrt_webview_v1_event_text", &nyrt_webview_v1_event_text);
+  expose_runtime_symbol("nyrt_webview_v1_window_bounds", &nyrt_webview_v1_window_bounds);
+  expose_runtime_symbol("nyrt_webview_v1_set_minimum_window_size", &nyrt_webview_v1_set_minimum_window_size);
+  expose_runtime_symbol("nyrt_webview_v1_preview", &nyrt_webview_v1_preview);
+  expose_runtime_symbol("nyrt_webview_v1_screenshot", &nyrt_webview_v1_screenshot);
+  expose_runtime_symbol("nyrt_webview_v1_named_screenshot", &nyrt_webview_v1_named_screenshot);
+  expose_runtime_symbol("nyrt_webview_v1_spelling_words", &nyrt_webview_v1_spelling_words);
+  expose_runtime_symbol("nyrt_webview_v1_clipboard", &nyrt_webview_v1_clipboard);
+  expose_runtime_symbol("nyrt_webview_v1_tray", &nyrt_webview_v1_tray);
   expose_runtime_symbol("nyrt_game_v1_available", &nyrt_game_v1_available);
   expose_runtime_symbol("nyrt_game_v1_open", &nyrt_game_v1_open);
   expose_runtime_symbol("nyrt_game_v1_open_canvas", &nyrt_game_v1_open_canvas);

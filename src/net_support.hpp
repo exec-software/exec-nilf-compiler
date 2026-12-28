@@ -31,6 +31,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -185,14 +186,12 @@ inline bool last_call_would_block() {
 /**
  * The address a listening socket may bind.
  *
- * Numeric only, by design — see the note at the top. `localhost` is accepted
- * because it is what a developer types and because its meaning here is not in
- * doubt; an empty host means every interface, which is what a container or a
- * reverse proxy behind a firewall wants and what a laptop on a café network
- * very much does not. The caller chooses, and this does not choose for them.
+ * Keep the IPv4 wildcard and localhost aliases. An IPv6 listener must name
+ * a native IPv6 address explicitly.
  */
 inline bool fill_bind_address(const std::string &host, std::int64_t port,
-                              sockaddr_in &into, std::string &error) {
+                              sockaddr_storage &into, int &size,
+                              std::string &error) {
   if (host.find('\0') != std::string::npos) {
     error = "net: a host must not contain a NUL byte";
     return false;
@@ -201,23 +200,63 @@ inline bool fill_bind_address(const std::string &host, std::int64_t port,
     error = "net: a port must be between 1 and 65535";
     return false;
   }
-  std::memset(&into, 0, sizeof(into));
-  into.sin_family = AF_INET;
-  into.sin_port = htons(static_cast<std::uint16_t>(port));
-
-  if (host.empty() || host == "*") {
-    into.sin_addr.s_addr = htonl(INADDR_ANY);
+  sockaddr_in ipv4{};
+  ipv4.sin_family = AF_INET;
+  ipv4.sin_port = htons(static_cast<std::uint16_t>(port));
+  if (host.empty() || host == "0.0.0.0" || host == "*") {
+    ipv4.sin_addr.s_addr = htonl(INADDR_ANY);
+  } else if (host == "localhost") {
+    ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  } else if (::inet_pton(AF_INET, host.c_str(), &ipv4.sin_addr) != 1) {
+    sockaddr_in6 ipv6{};
+    if (::inet_pton(AF_INET6, host.c_str(), &ipv6.sin6_addr) != 1) {
+      error = "net: a bind address must be numeric, empty, or localhost";
+      return false;
+    }
+    if (IN6_IS_ADDR_UNSPECIFIED(&ipv6.sin6_addr) ||
+        IN6_IS_ADDR_V4MAPPED(&ipv6.sin6_addr)) {
+      error = "net: an IPv6 bind address must be explicit and cannot be IPv4-mapped";
+      return false;
+    }
+    ipv6.sin6_family = AF_INET6;
+    ipv6.sin6_port = ipv4.sin_port;
+    std::memcpy(&into, &ipv6, sizeof(ipv6));
+    size = sizeof(ipv6);
     return true;
   }
-  if (host == "localhost") {
-    into.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    return true;
-  }
-  if (::inet_pton(AF_INET, host.c_str(), &into.sin_addr) == 1)
-    return true;
+  std::memcpy(&into, &ipv4, sizeof(ipv4));
+  size = sizeof(ipv4);
+  return true;
+}
 
-  error = "net: a bind address must be numeric, empty, or localhost";
-  return false;
+struct PortAvailability {
+  bool available = false;
+  std::string error;
+};
+
+/** Test one exclusive IPv4 loopback bind and release it before returning. */
+inline PortAvailability ipv4_loopback_port_available(std::int64_t port) {
+  if (port < 1 || port > 65535)
+    return {false, "net: a port must be between 1 and 65535"};
+#if defined(__linux__)
+  const auto descriptor = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+  if (descriptor == invalid_socket) return {false, last_error_text()};
+
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(static_cast<std::uint16_t>(port));
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int result;
+  do {
+    result = ::bind(descriptor, reinterpret_cast<const sockaddr *>(&address), sizeof(address));
+  } while (result < 0 && errno == EINTR);
+  const int error = result < 0 ? errno : 0;
+  auto complaint = error != 0 && error != EADDRINUSE ? last_error_text() : std::string{};
+  close_descriptor(descriptor);
+  return {error == 0, std::move(complaint)};
+#else
+  return {false, "net: IPv4 loopback port availability is unavailable on this platform"};
+#endif
 }
 
 /** Open, bind and listen in one step, because no caller wants them apart. */
@@ -227,8 +266,9 @@ inline Opened listen_on(const std::string &host, std::int64_t port,
   if (!ensure_started(opened.error))
     return opened;
 
-  sockaddr_in address{};
-  if (!fill_bind_address(host, port, address, opened.error))
+  sockaddr_storage address{};
+  int address_size = 0;
+  if (!fill_bind_address(host, port, address, address_size, opened.error))
     return opened;
 
 #if !defined(SO_REUSEPORT) || defined(_WIN32)
@@ -237,7 +277,7 @@ inline Opened listen_on(const std::string &host, std::int64_t port,
     return opened;
   }
 #endif
-  const socket_descriptor descriptor = ::socket(AF_INET, SOCK_STREAM, 0);
+  const socket_descriptor descriptor = ::socket(address.ss_family, SOCK_STREAM, 0);
   if (descriptor == invalid_socket) {
     opened.error = last_error_text();
     return opened;
@@ -245,6 +285,11 @@ inline Opened listen_on(const std::string &host, std::int64_t port,
 
   opened.error = prepare_socket(descriptor);
   const int reuse = 1;
+  const int ipv6_only = 1;
+  if (opened.error.empty() && address.ss_family == AF_INET6 &&
+      ::setsockopt(descriptor, IPPROTO_IPV6, IPV6_V6ONLY,
+                   reinterpret_cast<const char *>(&ipv6_only), sizeof(ipv6_only)) != 0)
+    opened.error = last_error_text();
 #if defined(_WIN32)
   constexpr int reuse_option = SO_EXCLUSIVEADDRUSE;
 #else
@@ -266,7 +311,7 @@ inline Opened listen_on(const std::string &host, std::int64_t port,
   }
 
   if (::bind(descriptor, reinterpret_cast<sockaddr *>(&address),
-             sizeof(address)) != 0) {
+             address_size) != 0) {
     opened.error = last_error_text();
     close_descriptor(descriptor);
     return opened;

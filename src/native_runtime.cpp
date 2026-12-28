@@ -1,9 +1,12 @@
+#include "../../common/webview_provider_v1.h"
+#include "../../common/webview_clipboard_v1.h"
 #include "native_runtime.hpp"
 #include "../../common/standard_streams.hpp"
 #include "../../common/strict_json.hpp"
 #include "../../common/content_digest.hpp"
 #include "../../common/windows_environment.hpp"
 #include "ordinary_io_intrinsic.hpp"
+#include "byte_xor.hpp"
 #include "dynamic_type.hpp"
 #include "database_runtime.hpp"
 #include "ui_runtime.hpp"
@@ -913,6 +916,9 @@ std::int32_t nyrt_display_v1(const char *operation, const char *text,
 std::int32_t nyrt_webview_v1_configure(const char *path, std::int64_t *value, const char **error) noexcept {
   return webview_number_result(value, error, [&] { return context.webview.configure(webview_text_argument(path)); });
 }
+std::int32_t nyrt_webview_v1_disable_graphics_acceleration(std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.disable_graphics_acceleration(); });
+}
 std::int32_t nyrt_webview_v1_window(const char *title, std::int64_t width, std::int64_t height, std::int64_t *value, const char **error) noexcept {
   return webview_number_result(value, error, [&] { return context.webview.window(webview_text_argument(title), width, height); });
 }
@@ -924,6 +930,18 @@ std::int32_t nyrt_webview_v1_browser(std::int64_t handle, std::int64_t command, 
 }
 std::int32_t nyrt_webview_v1_show(std::int64_t handle, std::int64_t *value, const char **error) noexcept {
   return webview_number_result(value, error, [&] { return context.webview.show(handle); });
+}
+std::int32_t nyrt_webview_v1_window_control(std::int64_t handle, std::int64_t command, std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.window_control(handle, command); });
+}
+std::int32_t nyrt_webview_v1_configure_modal(std::int64_t child, std::int64_t parent, std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.configure_modal(child, parent); });
+}
+std::int32_t nyrt_webview_v1_configure_chrome(std::int64_t window, const char *uri, std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.configure_chrome(window, webview_text_argument(uri)); });
+}
+std::int32_t nyrt_webview_v1_configure_spelling(std::int64_t window, const char *uri, std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.configure_spelling(window, webview_text_argument(uri)); });
 }
 std::int32_t nyrt_webview_v1_poll(std::int64_t handle, std::int64_t *value, const char **error) noexcept {
   return webview_number_result(value, error, [&] { return context.webview.poll(handle); });
@@ -943,11 +961,77 @@ std::int32_t nyrt_webview_v1_load_html(std::int64_t handle, const char *text, st
 std::int32_t nyrt_webview_v1_evaluate_function(std::int64_t handle, const char *text, std::int64_t *value, const char **error) noexcept {
   return webview_number_result(value, error, [&] { return context.webview.evaluate_function(handle, webview_text_argument(text)); });
 }
+std::int32_t nyrt_webview_v1_select_folder(std::int64_t handle, const char *title, std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.select_folder(handle, webview_text_argument(title)); });
+}
+std::int32_t nyrt_webview_v1_select_file(std::int64_t handle, const char *title, const char *filters, std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] {
+    return context.webview.select_file(handle, webview_text_argument(title), webview_text_argument(filters));
+  });
+}
+std::int32_t nyrt_webview_v1_save_file(std::int64_t handle, const char *title, const char *name, const char *filters,
+                                      std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] {
+    return context.webview.save_file(handle, webview_text_argument(title), webview_text_argument(name), webview_text_argument(filters));
+  });
+}
+std::int32_t nyrt_webview_v1_microphone(std::int64_t handle, std::int64_t command, const char *argument,
+                                       std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] {
+    return context.webview.microphone(handle, command, webview_text_argument(argument));
+  });
+}
 std::int32_t nyrt_webview_v1_event_number(std::int64_t handle, const char *text, std::int64_t *value, const char **error) noexcept {
   return webview_number_result(value, error, [&] { return context.webview.event_number(handle, webview_text_argument(text)); });
 }
 std::int32_t nyrt_webview_v1_event_text(std::int64_t handle, const char *text, const char **value, const char **error) noexcept {
   return webview_text_result(value, error, [&] { return context.webview.event_text(handle, webview_text_argument(text)); });
+}
+std::int32_t nyrt_webview_v1_configure_inspector(std::int64_t window, std::int64_t mode, const char *uri, std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.configure_inspector(window, mode, webview_text_argument(uri)); });
+}
+std::int32_t nyrt_webview_v1_window_bounds(std::int64_t handle, std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height,
+                                        const char **value, const char **error) noexcept {
+  return webview_text_result(value, error, [&] { return context.webview.window_bounds(handle, x, y, width, height); });
+}
+std::int32_t nyrt_webview_v1_set_minimum_window_size(std::int64_t handle, std::int64_t width, std::int64_t height,
+                                                  std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.set_minimum_window_size(handle, width, height); });
+}
+std::int32_t nyrt_webview_v1_preview(std::int64_t handle, std::int64_t command, const char *argument,
+                                   const char **value, const char **error) noexcept {
+  return webview_text_result(value, error, [&] { return context.webview.preview(handle, command, webview_text_argument(argument)); });
+}
+
+std::int32_t nyrt_webview_v1_screenshot(std::int64_t handle, std::int64_t command, const char *argument,
+                                       const char **value, const char **error) noexcept {
+  return webview_text_result(value, error, [&] { return context.webview.screenshot(handle, command, webview_text_argument(argument)); });
+}
+std::int32_t nyrt_webview_v1_named_screenshot(std::int64_t handle, std::int64_t command, const char *argument,
+                                       const char **value, const char **error) noexcept {
+  return webview_text_result(value, error, [&] { return context.webview.named_screenshot(handle, command, webview_text_argument(argument)); });
+}
+
+std::int32_t nyrt_webview_v1_clipboard(std::int64_t handle, std::int64_t command, const char *argument,
+                                         std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] {
+    const auto *input = webview_text_argument(argument);
+    std::size_t size = 0;
+    while (size <= NILWV_CLIPBOARD_MAX_TEXT_BYTES && input[size] != '\0') ++size;
+    if (size > NILWV_CLIPBOARD_MAX_TEXT_BYTES)
+      throw std::invalid_argument("webview: clipboard text exceeds 65536 bytes");
+    return context.webview.clipboard(handle, command, std::string(input, size));
+  });
+}
+
+std::int32_t nyrt_webview_v1_spelling_words(std::int64_t handle, std::int64_t command, const char *argument,
+                                   const char **value, const char **error) noexcept {
+  return webview_text_result(value, error, [&] { return context.webview.spelling_words(handle, command, webview_text_argument(argument)); });
+}
+
+std::int32_t nyrt_webview_v1_tray(std::int64_t handle, std::int64_t command, const char *argument,
+                                  std::int64_t *value, const char **error) noexcept {
+  return webview_number_result(value, error, [&] { return context.webview.tray(handle, command, webview_text_argument(argument)); });
 }
 
 std::int64_t nyrt_game_v1_available() noexcept { return ny::game::available() ? 1 : 0; }
@@ -2335,6 +2419,26 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       *value = checked.value ? 1 : 0;
       return 1;
     }
+    if (name == "bytes.xor_repeating") {
+      const auto bytes = [](std::uint64_t word) {
+        return checked_array(reinterpret_cast<const void *>(
+            static_cast<std::uintptr_t>(word)), NYRT_ARRAY_U8);
+      };
+      const auto *data = bytes(first);
+      const auto *key = bytes(second);
+      const auto *prefix = bytes(third);
+      if (!data || !key || !prefix) return fail("expected three byte arrays");
+      if (const char *invalid = ny::byte_xor::invalid_sizes(
+              data->length, key->length, prefix->length))
+        return fail(invalid);
+      auto *output = make_array(NYRT_ARRAY_U8, prefix->length + data->length);
+      if (!output) return fail("allocation failed");
+      ny::byte_xor::apply(output->data, data->data, data->length, key->data,
+                          key->length, prefix->data, prefix->length);
+      *value = reinterpret_cast<std::uintptr_t>(output);
+      return 1;
+    }
+
     if (name == "checksum.sha256_hex") {
       const auto *array = checked_array(reinterpret_cast<const void *>(static_cast<std::uintptr_t>(first)), NYRT_ARRAY_U8);
       if (!array || array->length > maximum_file_bytes) return fail("invalid or oversized byte array");

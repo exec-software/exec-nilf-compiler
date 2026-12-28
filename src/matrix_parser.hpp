@@ -182,6 +182,9 @@ private:
   // surfaces much later as a method call with no receiver.
   std::unordered_map<std::string, std::string> declared_types_;
 
+  // Choice owners used by explicit payload construction.
+  std::unordered_map<std::string, std::string> declared_choices_;
+
   // Only actual module-level definitions participate. Implementations refer
   // to an existing type and test names are metadata, not new symbols.
   std::unordered_map<std::string, token> parsed_declarations_;
