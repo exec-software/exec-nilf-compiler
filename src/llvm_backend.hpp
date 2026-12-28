@@ -1,6 +1,7 @@
 #ifndef NY_COMPILER_LLVM_BACKEND_HPP
 #define NY_COMPILER_LLVM_BACKEND_HPP
 
+#include "builtin_call.hpp"
 #include "vm.hpp"
 #include <cstddef>
 #include <memory>
@@ -16,10 +17,10 @@ namespace ny {
 
 struct nil_module;
 
-// Returns the exact argument count for legacy builtin CALL names only when
+// Returns the accepted argument counts for legacy builtin CALL names only when
 // the module has no same-named Ny definition. Tooling and native lowering use
 // this same declaration-first resolution contract.
-std::optional<std::size_t>
+std::optional<BuiltinCallArity>
 native_builtin_argument_count(const nil_module &mod, const std::string &name);
 
 // Native code generator using LLVM

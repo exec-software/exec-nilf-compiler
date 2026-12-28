@@ -903,7 +903,7 @@ static const nil_function *find_nil_function(const nil_module &mod,
   return match;
 }
 
-std::optional<std::size_t>
+std::optional<BuiltinCallArity>
 native_builtin_argument_count(const nil_module &mod, const std::string &name) {
   // A real Ny definition wins over a legacy builtin spelling. Check presence
   // rather than uniqueness here so duplicate definitions still reach the
@@ -912,7 +912,23 @@ native_builtin_argument_count(const nil_module &mod, const std::string &name) {
     if (function.name == name)
       return std::nullopt;
   }
-  return native_builtin_arity(name);
+  if (name == "String__substring") return builtin_call_arity(name);
+  if (const auto fixed = native_builtin_arity(name))
+    return BuiltinCallArity{*fixed, *fixed};
+  return std::nullopt;
+}
+
+static bool validate_native_builtin_arity(const std::string &name,
+                                          const std::string &caller,
+                                          std::size_t count, BuiltinCallArity arity) {
+  if (count >= arity.minimum && count <= arity.maximum) return true;
+  std::cerr << "[NativeCodegen] CALL to builtin '" << name
+            << "' in function '" << caller << "' encodes " << count
+            << " argument(s), expected " << arity.minimum;
+  if (arity.maximum != arity.minimum)
+    std::cerr << " to " << arity.maximum;
+  std::cerr << '\n';
+  return false;
 }
 
 static std::optional<std::size_t>
@@ -1042,13 +1058,9 @@ collect_native_reachable_functions(const nil_module &mod) {
       const std::string &callee_name = instruction.args[0];
       if (const auto builtin_count =
               native_builtin_argument_count(mod, callee_name)) {
-        if (*encoded_argument_count != *builtin_count) {
-          std::cerr << "[NativeCodegen] CALL to builtin '" << callee_name
-                    << "' in function '" << function->name << "' encodes "
-                    << *encoded_argument_count << " argument(s), expected "
-                    << *builtin_count << '\n';
+        if (!validate_native_builtin_arity(callee_name, function->name,
+                                           *encoded_argument_count, *builtin_count))
           return std::nullopt;
-        }
         continue;
       }
 
@@ -4567,13 +4579,9 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
       const std::string &callee_name = instruction.args[0];
       if (const auto builtin_count =
               native_builtin_argument_count(mod, callee_name)) {
-        if (*encoded_argument_count != *builtin_count) {
-          std::cerr << "[NativeCodegen] CALL to builtin '" << callee_name
-                    << "' in function '" << fn.name << "' encodes "
-                    << *encoded_argument_count << " argument(s), expected "
-                    << *builtin_count << '\n';
+        if (!validate_native_builtin_arity(callee_name, fn.name,
+                                           *encoded_argument_count, *builtin_count))
           return false;
-        }
         continue;
       }
 
@@ -4869,7 +4877,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
 
       // Legacy method spellings emitted by source and packaged NIL use the
       // same checked lowering as canonical indexing/length opcodes. Their
-      // exact arity has already been verified above, and a real Ny function
+      // accepted arity has already been verified above, and a real Ny function
       // with the same name always takes precedence over a builtin alias.
       bool scalar_array_method = false;
       if (op == Opcode::CALL && minstr.args.size() == 2 &&
@@ -5626,24 +5634,29 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           impl_->builder->CreateUnreachable();
           skip_until_label = true;
           impl_->value_stack.clear();
-        } else if (is_legacy_builtin && callee_name == "String__substr") {
-          auto *length = impl_->popValue();
+        } else if (is_legacy_builtin &&
+                   (callee_name == "String__substr" || callee_name == "String__substring")) {
+          auto *length = *encoded_argument_count == 3 ? impl_->popValue() : nullptr;
           auto *start = impl_->popValue();
           auto *text = impl_->popValue();
           if (!text || !text->getType()->isPointerTy() ||
               native_handle_kind_for_nil_type(mod, impl_->nilType(text)) != native_handle_kind::text ||
               !native_value_is_numeric_scalar(start) || !start->getType()->isIntegerTy() ||
-              !native_value_is_numeric_scalar(length) || !length->getType()->isIntegerTy()) {
-            std::cerr << "[NativeCodegen] String__substr requires text and two integer bounds in function '"
-                      << fn.name << "'\n";
+              (length && (!native_value_is_numeric_scalar(length) || !length->getType()->isIntegerTy()))) {
+            std::cerr << "[NativeCodegen] " << callee_name << " requires text and "
+                      << (callee_name == "String__substr" ? "two " : "")
+                      << "integer bounds in function '" << fn.name << "'\n";
             return false;
           }
+          auto *word = llvm::Type::getInt64Ty(ctx);
           auto *type = llvm::FunctionType::get(llvm::PointerType::getUnqual(ctx),
-              {llvm::PointerType::getUnqual(ctx), llvm::Type::getInt64Ty(ctx),
-               llvm::Type::getInt64Ty(ctx)}, false);
+              {llvm::PointerType::getUnqual(ctx), word, word}, false);
           auto runtime = impl_->module->getOrInsertFunction("nyrt_text_substr", type);
+          // The host clamps to available bytes before adding the start offset.
+          auto *count = length ? impl_->coerceToI64(length)
+                               : llvm::ConstantInt::get(word, std::numeric_limits<std::int64_t>::max());
           auto *result = impl_->builder->CreateCall(type, runtime.getCallee(),
-              {text, impl_->coerceToI64(start), impl_->coerceToI64(length)});
+              {text, impl_->coerceToI64(start), count});
           emit_allocation_null_check(result, "text substring");
           impl_->pushValue(result, "text");
         } else if (is_legacy_builtin && callee_name == "alloc") {

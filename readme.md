@@ -29,6 +29,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [NIL-0196 — Portable assertion paths in compiled libraries](docs/design/NIL-0196-library-assertion-paths.md)
 - [Captured process execution](docs/design/NIL-0230-hosted-process-capture.md)
 - [Foreground child processes](docs/design/NIL-0231-foreground-child-processes.md)
+- [Native substring calls](docs/design/NIL-0233-native-substring.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package
