@@ -27,6 +27,7 @@ public:
   Result window(const std::string &title, std::int64_t width, std::int64_t height);
   // A checked, exclusive child of a UI row or column in this execution.
   Result mount(ui::Context &ui, std::int64_t parent);
+  Result mount_profile(ui::Context &ui, std::int64_t parent, const std::string &directory);
   Result browser(std::int64_t window, std::int64_t command);
   Result show(std::int64_t window);
   Result navigate(std::int64_t window, const std::string &url);
@@ -38,6 +39,7 @@ public:
   Result release_event(std::int64_t snapshot);
   Result close(std::int64_t window);
 private:
+  Result mount_impl(ui::Context &ui, std::int64_t parent, const std::string *directory);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
