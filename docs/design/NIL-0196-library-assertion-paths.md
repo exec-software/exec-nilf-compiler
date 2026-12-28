@@ -1,6 +1,7 @@
 # NIL-0196 — Portable assertion paths in compiled libraries
 
-- **Status** Proposed for the compiler component.
+- **Status** Implemented. [NIL-0242](NIL-0242-source-labels.md) updates
+  ordinary application builds.
 - **Scope** Ny and Matrix assertions in `--emit-library` output.
 
 ## Context
@@ -21,8 +22,7 @@ assertion kind. Leave paths without a corresponding embedded source alone.
 ## Tradeoffs
 
 The library label identifies the source within the package. A debugger
-needs the package root to locate a local copy. Ordinary builds still
-report their original source paths. Compiler diagnostics and user string
+needs the package root to locate a local copy. Application labels follow NIL-0242. Compiler diagnostics and user string
 literals stay untouched. Rewriting serialized strings would also modify
 user text that happens to contain a source path.
 

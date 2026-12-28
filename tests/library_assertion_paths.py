@@ -33,13 +33,13 @@ def nil_string(text):
     return len(data).to_bytes(4, "little") + data
 
 
-def compile_fixture(root, source, library):
+def compile_fixture(root, source, library, *extra):
     output = root / ("library.nil" if library else "ordinary.nil")
     command = [COMPILER, "--quiet", "--no-stdlib", "--no-bundle", "--emit-binary-nil",
                "--sdk-path", root, "--output", output]
     if library:
         command.append("--emit-library")
-    subprocess.run([*command, source], cwd=root, check=True, timeout=30)
+    subprocess.run([*command, *extra, source], cwd=root, check=True, timeout=30)
     return output.read_bytes()
 
 
@@ -56,10 +56,20 @@ class AssertionPaths(unittest.TestCase):
                     source.parent.mkdir(parents=True)
                     source.write_text(body, encoding="utf-8")
                     ordinary = compile_fixture(root, source, False)
-                    # Windows may render the full path with either separator.
+                    self.assertIn(nil_string(source.name + suffix), ordinary)
+                    self.assertNotIn(root.name.encode(), ordinary)
+                    self.assertIn(nil_string(LITERAL), ordinary)
+                    debug = compile_fixture(root, source, False, "--debug-info")
                     paths = {str(source), source.as_posix()}
-                    self.assertTrue(any(nil_string(path + suffix) in ordinary for path in paths),
-                                    "ordinary assertions must keep the source path")
+                    self.assertTrue(any(nil_string(path + suffix) in debug for path in paths),
+                                    "explicit debug builds must retain original locations")
+                    mapped = compile_fixture(root, source, False,
+                                             f"--source-prefix-map={source.parent}=first",
+                                             f"--source-prefix-map={root}=fallback",
+                                             f"--source-prefix-map={source.parent}=project/src")
+                    self.assertIn(nil_string("project/src/" + source.name + suffix), mapped)
+                    self.assertNotIn(root.name.encode(), mapped)
+                    self.assertIn(nil_string(LITERAL), mapped)
                     library = compile_fixture(root, source, True)
                     self.assertTrue(nil_string(logical + suffix) in library,
                                     "expected the embedded source name and line")

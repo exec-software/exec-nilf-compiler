@@ -438,7 +438,7 @@ static bool append_serialized_nil_parameter(
 // before any access is rewritten, including markers in a later branch. Cells
 // are initialized once per invocation, so two arguments addressing one binding
 // share it immediately and forwarding a reference never performs copy-back.
-static void lower_binding_references(nil_module &module) {
+static void lower_binding_references(nil_module &module, const codegen_options &options) {
   struct cell_binding {
     std::string type;
     std::string storage;
@@ -513,7 +513,8 @@ static void lower_binding_references(nil_module &module) {
     // No user statement is attributed to the compiler's storage setup. The
     // original parameter slots remain valid until each cell is initialized.
     nil_instruction setup;
-    setup.source_file = function.source_file;
+    if (options.include_source_debug)
+      setup.source_file = options.source_label(function.source_file);
     std::set<std::string> pending_dynamic_cells;
     for (const auto &[slot, cell] : cells) {
       if (cell.reference_parameter) continue;
@@ -6033,9 +6034,16 @@ public:
         push_instr("STR_CONCAT", {}, e.line);
       };
       const auto &source = assertion.source_file.empty() ? out_fn.source_file : assertion.source_file;
-      const auto &names = cg_.options_.library_source_names;
-      const auto found = names.find(source);
-      const auto &file = found == names.end() ? source : found->second;
+      const auto &options = cg_.options_;
+      const auto library = options.library_source_names.find(source);
+      std::string file;
+      if (library != options.library_source_names.end())
+        file = library->second;
+      else if (options.include_source_debug || options.mode == build_mode::test_mode ||
+               options.mapped_source_names.count(source))
+        file = options.source_label(source);
+      else
+        file = std::filesystem::path(source).filename().string();
       text(file + ":" + std::to_string(e.line) + ": assertion failed: assert." + assertion.method + "; actual=");
       append_value(0);
       append_text("; expected=");
@@ -6531,7 +6539,7 @@ private:
 public:
   void attach_source_debug(nil_instruction &instruction) const {
     if (!cg_.options_.include_source_debug || out_fn.source_file.empty()) return;
-    instruction.source_file = out_fn.source_file;
+    instruction.source_file = cg_.options_.source_label(out_fn.source_file);
     for (const auto &binding : local_bindings) {
       const auto type = local_var_types.find(binding.first);
       const auto depth = local_depths.find(binding.first);
@@ -8042,7 +8050,7 @@ codegen::assemble_module(const ast_program &program,
   }
 
   try {
-    lower_binding_references(*mod);
+    lower_binding_references(*mod, options_);
     finalize_nil_switch_returns(*mod);
     if (std::any_of(mod->structs.begin(), mod->structs.end(),
                     [](const auto &schema) { return binding_cell_value_type(schema.name).has_value(); }))

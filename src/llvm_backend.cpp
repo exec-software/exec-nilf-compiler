@@ -3062,7 +3062,12 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
            impl_->builder->CreateGlobalString(fn.name),
            llvm::ConstantInt::get(word, std::max(0, line))});
     };
-    emit_profile_site(fn.source_file, fn.source_line);
+    // fn.source_file is the compiler's diagnostic path, even when there
+    // is no debug metadata. Only explicit instruction capsules are public.
+    const auto first_site = std::find_if(fn.body.begin(), fn.body.end(),
+        [](const auto &instruction) { return !instruction.source_file.empty(); });
+    emit_profile_site(first_site == fn.body.end() ? "" : first_site->source_file,
+                      fn.source_line);
 
     struct NativeStructInitialization {
       const nil_struct_def *definition = nullptr;
@@ -5107,8 +5112,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
       case Opcode::CALL_METHOD:
       case Opcode::INTEROP_CALL:
       case Opcode::PARALLEL_MAP:
-        emit_profile_site(minstr.source_file.empty() ? fn.source_file : minstr.source_file,
-                          minstr.debug_line);
+        emit_profile_site(minstr.source_file, minstr.debug_line);
         break;
       default:
         break;

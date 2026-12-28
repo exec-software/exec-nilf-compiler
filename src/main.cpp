@@ -378,6 +378,50 @@ static std::string quote_posix_shell_argument(const std::string &argument) {
 }
 #endif
 
+// Map source labels as structured paths before serialization. User text,
+// diagnostic locations and dependency paths never pass through this map.
+struct source_prefix_map {
+  std::filesystem::path root;
+  std::string label;
+};
+
+static std::optional<source_prefix_map> parse_source_prefix_map(const std::string &value) {
+  const auto separator = value.find('=');
+  if (separator == std::string::npos || separator == 0) return std::nullopt;
+  const auto label = value.substr(separator + 1);
+  if (label.empty() || label.size() > 16384 || !ny::valid_debug_utf8(label) ||
+      label.find_first_of("\\:=") != std::string::npos) return std::nullopt;
+  for (std::size_t start = 0;;) {
+    const auto end = label.find('/', start);
+    const auto part = label.substr(start, end - start);
+    if (part.empty() || part == "." || part == "..") return std::nullopt;
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+  std::filesystem::path root(value.substr(0, separator));
+  if (!root.is_absolute()) return std::nullopt;
+  std::error_code error;
+  root = std::filesystem::canonical(root, error);
+  if (error || !std::filesystem::is_directory(root, error)) return std::nullopt;
+  return source_prefix_map{root, label};
+}
+
+static std::string mapped_source_name(const std::filesystem::path &source,
+                                     const std::vector<source_prefix_map> &maps) {
+  // Source files and roots have already been canonicalized. A matching
+  // child of a deeper root takes precedence. Last wins for repeated roots.
+  std::string name;
+  std::size_t matched = 0;
+  for (const auto &map : maps) {
+    if (map.root.native().size() < matched) continue;
+    const auto relative = source.lexically_relative(map.root);
+    if (relative.empty() || relative.is_absolute() || *relative.begin() == "..") continue;
+    matched = map.root.native().size();
+    name = map.label + "/" + relative.generic_string();
+  }
+  return name;
+}
+
 static void print_usage(std::ostream &out = std::cerr) {
   out << "Usage:\n"
       << "  nilcompiler [options] -o <output> <source> [<source> ...]\n"
@@ -423,6 +467,8 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  --embed-context                Embed annotated context in native ELF/PE/Mach-O output\n"
       << "  --no-context-registration      Retain annotations without generated AI runtime registration\n"
       << "  --debug-info                   Retain source paths and lexical locals in NIL\n"
+      << "  --source-prefix-map=FROM=TO    Label assertion and debug paths under an absolute directory\n"
+      << "                                 with a portable relative prefix (repeatable)\n"
       << "  --inspect-context <artifact>   Print context JSON from NIL or ELF/PE/Mach-O; no execution\n"
       << "  --jit                          Execute through LLVM JIT (requires "
          "--native)\n"
@@ -813,6 +859,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   bool embed_context = false;
   bool no_context_registration = false;
   bool source_debug = false;
+  std::vector<source_prefix_map> source_maps;
   bool bundle_output = true;
   bool explicit_bundle_option = false;
   std::optional<std::string> bundle_interpreter;
@@ -874,6 +921,14 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       list_tests = a == "--test-list";
     } else if (a == "--native") {
       use_native = true;
+    } else if (a.rfind("--source-prefix-map=", 0) == 0) {
+      const auto map = parse_source_prefix_map(a.substr(sizeof("--source-prefix-map=") - 1));
+      if (!map) {
+        std::cerr << "Error: --source-prefix-map=FROM=TO needs an existing absolute directory "
+                     "and a nonempty portable relative label\n";
+        return 1;
+      }
+      source_maps.push_back(*map);
     } else if (a == "--debug-info") {
       source_debug = true;
     } else if (a == "--embed-context") {
@@ -966,6 +1021,10 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
   }
 
+  if (!source_maps.empty() && (analysis || emit_library || compile_tests || list_tests)) {
+    std::cerr << "Error: --source-prefix-map requires an application build\n";
+    return 1;
+  }
   if ((compile_tests || list_tests) && (skip_typecheck || emit_library || analysis)) {
     std::cerr << "Error: --test and --test-list require full type checking and cannot be combined with --no-typecheck, --emit-library, or --analyze\n";
     return 1;
@@ -2096,6 +2155,19 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
               });
   }
 
+  if (!source_maps.empty()) {
+    std::set<std::string> labels;
+    for (const auto &unit : units) {
+      if (embedded_sources.count(unit.path)) continue;
+      auto label = mapped_source_name(unit.path, source_maps);
+      if (label.empty()) continue;
+      if (label.size() > 16384 || !ny::valid_debug_utf8(label) || !labels.insert(label).second) {
+        std::cerr << "Error: --source-prefix-map produced an invalid or duplicate source label\n";
+        return 1;
+      }
+      opts.mapped_source_names.emplace(unit.path, std::move(label));
+    }
+  }
   opts.include_source_debug = source_debug;
   opts.emit_context_registration = !no_context_registration;
   if (compile_tests || list_tests) opts.mode = ny::build_mode::test_mode;

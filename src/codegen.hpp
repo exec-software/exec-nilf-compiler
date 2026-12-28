@@ -74,6 +74,13 @@ struct codegen_options {
   build_mode mode = build_mode::debug_mode; // Default to debug
   // Only library builds have validated, portable names for primary sources.
   std::map<std::string, std::string> library_source_names;
+  // Application mappings change emitted labels only. Keep the original
+  // function source available for diagnostics and test discovery.
+  std::map<std::string, std::string> mapped_source_names;
+  const std::string &source_label(const std::string &source) const {
+    const auto found = mapped_source_names.find(source);
+    return found == mapped_source_names.end() ? source : found->second;
+  }
 };
 
 // A simple NIL instruction abstraction used by codegen to assemble textual
