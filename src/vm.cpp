@@ -5,6 +5,8 @@
 #include "pattern_engine.hpp"
 #include "nildata.hpp"
 #include "codegen.hpp"
+#include "nil_import.hpp"
+#include "builtin_call.hpp"
 #include "array_intrinsic.hpp"
 #include "binary32.hpp"
 #include "binding_reference.hpp"
@@ -56,6 +58,7 @@
 #include <pwd.h>
 #include <unistd.h>
 #include <sys/wait.h>
+#include <spawn.h>
 #include <poll.h>
 #include <signal.h>
 #else
@@ -75,6 +78,7 @@ extern char **environ;
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include "../../nilbuild/process.hpp" // UTF-16 argv quoting for foreground processes
 #else
 #include <dlfcn.h>
 #endif
@@ -293,7 +297,7 @@ static std::int64_t scalar_integer_bits(std::uint64_t bits, unsigned width,
                                         bool is_unsigned) {
   if (width < 64)
     bits &= (std::uint64_t(1) << width) - 1;
-  if (is_unsigned)
+  if (is_unsigned && width < 64)
     return static_cast<std::int64_t>(bits);
   if (width == 64)
     return bits <= std::uint64_t(INT64_MAX)
@@ -380,7 +384,10 @@ static Value scalar_arithmetic(const Instruction &instruction,
     if (!is_unsigned && a == minimum && b == -1)
       throw std::runtime_error(op == Opcode::DIV ? "Integer division overflow"
                                                 : "Integer modulo overflow");
-    result = std::uint64_t(op == Opcode::DIV ? a / b : a % b);
+    if (is_unsigned)
+      result = op == Opcode::DIV ? ua / ub : ua % ub;
+    else
+      result = std::uint64_t(op == Opcode::DIV ? a / b : a % b);
     break;
   }
   case Opcode::SHL:
@@ -400,46 +407,6 @@ static Value scalar_arithmetic(const Instruction &instruction,
   default: throw std::runtime_error("Invalid integer arithmetic operation");
   }
   return scalar_integer_bits(result, width, is_unsigned);
-}
-
-struct BuiltinCallArity {
-  std::size_t minimum;
-  std::size_t maximum;
-};
-
-static std::optional<BuiltinCallArity>
-builtin_call_arity(const std::string &name) {
-  if (name == "panic" || name == "ny__lang__core__panic") {
-    return BuiltinCallArity{1, 1};
-  }
-  if (name == "core__to_string" || name == "core__to_string_i64" ||
-      name == "core__to_string_f64" ||
-      name == "f64_to_str" ||
-      name.find("__f64_to_str") != std::string::npos ||
-      name.find("vm__get_address") != std::string::npos ||
-      name == "String__len" || name == "String__length" ||
-      name == "String__to_uppercase" || name == "String__to_upper" ||
-      name == "String__to_lowercase" || name == "String__to_lower" ||
-      name == "String__trim" || name == "array__len" ||
-      name == "array__length" || name == "array__capacity" || name == "__ritual_len" ||
-      name == "__ritual_iter" || name == "__ritual_next" ||
-      name == "__ritual_is_done" || name == "__ritual_value") {
-    return BuiltinCallArity{1, 1};
-  }
-  if (name == "String__contains" || name == "String__starts_with" ||
-      name == "String__ends_with" || name == "array__push" ||
-      name == "array__get" || name == "array__reserve" || name == "__ritual_index" ||
-      name == "__ritual_tuple_get") {
-    return BuiltinCallArity{2, 2};
-  }
-  if (name == "String__find" || name == "String__substring") {
-    return BuiltinCallArity{2, 3};
-  }
-  if (name == "String__substr" || name == "String__replace" ||
-      name == "array__set") {
-    return BuiltinCallArity{3, 3};
-  }
-  return std::nullopt;
 }
 
 static void validate_builtin_call_arity(const std::string &name,
@@ -860,6 +827,11 @@ void VM::resetRuntimeState(const std::string &root_function) {
 
 void VM::loadProgram(const std::vector<Instruction> &program,
                      const std::unordered_map<std::string, Value> &constants) {
+  for (const auto &ins : program) {
+    if (ins.is_function_entry && has_nil_import(ins.function_annotations))
+      throw std::runtime_error(unresolved_nil_import(
+          ins.args.empty() ? "<unnamed>" : ins.args.front()));
+  }
   validate_nil_parallel_contract(program);
   validate_nil_owned_contract(program);
   validate_nil_fault_contract(program);
@@ -867,6 +839,7 @@ void VM::loadProgram(const std::vector<Instruction> &program,
   if (checkpoint_generation_ == std::numeric_limits<std::uint64_t>::max())
     throw std::runtime_error("VM program generation exhausted");
   ++checkpoint_generation_;
+  endLiveSession();
   program_ = program;
   class_metadata_ = program.empty() ? nullptr : program.front().module_metadata;
   provenance_type_cache_.clear();
@@ -1412,12 +1385,49 @@ std::shared_ptr<VM::CheckpointState> VM::cloneCheckpointState(
     copied.data.reserve(copied_capacity);
     for (const auto &value : block.data)
       copied.data.push_back(clone.value(value));
-    clone.charge(block.byte_data.size());
+    const auto byte_capacity = block.compact_bytes()
+        ? block.byte_data.capacity() : block.byte_data.size();
+    clone.charge(byte_capacity);
+    copied.byte_data.reserve(byte_capacity);
     copied.byte_data = block.byte_data;
     result->heap_.emplace(pointer, std::move(copied));
   }
   result->bytes = clone.bytes();
   return result;
+}
+
+std::shared_ptr<const VM::CheckpointState> VM::saveNotebookBindings() {
+  // Only an empty operand stack at a top-level cell boundary is resumable.
+  // No return PC, pending exception or handler may point into the old code.
+  if (call_stack_.size() != 1 || call_stack_.front().fn_name != "main" ||
+      !stack_.empty() || pending_fault_ || !saved_faults_.empty() ||
+      !fault_regions_.empty() || gc_critical_depth_ || requested_exit_code_)
+    throw std::runtime_error("Notebook cell did not finish at a clean main boundary");
+  if (!databases_.empty() || !file_handles_.empty() || !file_locks_.empty() || !resolutions_.empty() ||
+      !socket_handles_.empty() || !keyring_operations_.empty() || !directory_listings_.empty())
+    throw std::runtime_error("Close open resources before the cell ends or run with --fresh");
+  gcCollect();
+  // The candidate will never run again. Exclude the module's constants and
+  // this request's arguments from the retained data budget.
+  constants_.clear();
+  args_.clear();
+  return cloneCheckpointState(*this, 16 * 1024 * 1024);
+}
+
+void VM::loadNotebookBindings(const CheckpointState &saved) {
+  // Clone all roots together. Mutating any alias in a failed cell must not
+  // touch committed values. The new main owns its own instruction range.
+  auto copy = cloneCheckpointState(saved, saved.max_bytes);
+  call_stack_.front().locals.swap(copy->call_stack_.front().locals);
+  globals_.swap(copy->globals_);
+  owned_scopes_.swap(copy->owned_scopes_);
+  heap_.swap(copy->heap_);
+  next_ptr_ = copy->next_ptr_;
+  next_file_handle_ = copy->next_file_handle_;
+  gc_threshold_ = copy->gc_threshold_;
+  alloc_count_ = copy->alloc_count_;
+  total_collections_ = copy->total_collections_;
+  total_allocated_bytes_ = copy->total_allocated_bytes_;
 }
 
 VM::Checkpoint VM::createCheckpoint(size_t max_bytes) const {
@@ -1879,7 +1889,7 @@ void VM::executeInstruction(const Instruction &instr) {
       // Value slots. They retain the same exact array<u8> language identity.
       // Do not admit raw u8 pointer allocations or any other array element.
       if (found != heap_.end() && expected == "array<u8>" &&
-          found->second.type_name == "bytes" && found->second.data.empty() &&
+          found->second.compact_bytes() && found->second.data.empty() &&
           found->second.element_count == found->second.byte_data.size())
         return;
       if (found == heap_.end() || found->second.type_name != "array" ||
@@ -2293,15 +2303,16 @@ void VM::executeInstruction(const Instruction &instr) {
       throw std::runtime_error("CALL: argument count must not be negative");
     requireStackValues(static_cast<size_t>(arg_count), "CALL " + fn_name);
 
-    // Debug Trace
-    // Debug Trace removed
+    if (live_builtin(fn_name)) {
+      auto result = live_generation_;
+      if (fn_name == "__nil_live_run") result = live_run_;
+      if (fn_name == "__nil_live_is_enabled") result = live_generation_ != 0;
+      pushStack(std::int64_t(result));
+      break;
+    }
 
-    // Built-in: print functions
-    // core__print / console__writeln: print string + newline
-    // println / console__write: print string (no extra newline)
-    bool is_println = (fn_name == "println" || fn_name == "core__print" ||
-                       fn_name == "console__writeln");
-    bool is_write   = (fn_name == "console__write" || fn_name == "console__sys_write");
+    const bool is_println = builtin_writes_line(fn_name);
+    const bool is_write = builtin_writes_text(fn_name);
     if (fn_name == "panic" || fn_name == "ny__lang__core__panic") {
       const Value message_value = popStack();
       const auto *message = std::get_if<std::string>(&message_value);
@@ -2579,24 +2590,28 @@ void VM::executeInstruction(const Instruction &instr) {
       std::reverse(args.begin(), args.end());
       const auto *handle = std::get_if<ArrayHandle>(&args.at(0));
       const auto found = handle ? heap_.find(handle->address) : heap_.end();
-      if (found == heap_.end() || found->second.type_name != "array")
+      if (found == heap_.end() || !found->second.is_array())
         throw std::runtime_error("array capacity operation requires a typed array handle");
-      auto &data = found->second.data;
+      auto &block = found->second;
       if (fn_name == "array__reserve") {
         const auto *minimum = std::get_if<std::int64_t>(&args.at(1));
         if (!minimum || *minimum < 0 ||
             *minimum > std::numeric_limits<std::int32_t>::max())
           throw std::runtime_error("array.reserve capacity must be between 0 and 2147483647");
-        data.reserve(static_cast<std::size_t>(*minimum));
+        if (block.compact_bytes())
+          block.byte_data.reserve(static_cast<std::size_t>(*minimum));
+        else
+          block.data.reserve(static_cast<std::size_t>(*minimum));
       } else {
-        if (data.capacity() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+        const auto capacity = block.compact_bytes() ? block.byte_data.capacity()
+                                                    : block.data.capacity();
+        if (capacity > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
           throw std::runtime_error("array capacity exceeds the i32 range");
-        pushStack(static_cast<std::int64_t>(data.capacity()));
+        pushStack(static_cast<std::int64_t>(capacity));
       }
       break;
     }
     // array__push(self: array<T> handle, elem: T) -> void
-    // Appends an element to a heap-allocated array (NEW_ARRAY_LITERAL).
     if (fn_name == "array__push") {
       std::vector<Value> args;
       for (int i = 0; i < arg_count; ++i) args.push_back(popStack());
@@ -2604,14 +2619,19 @@ void VM::executeInstruction(const Instruction &instr) {
       if (args.size() >= 2 && std::holds_alternative<ArrayHandle>(args[0])) {
         int64_t handle = std::get<ArrayHandle>(args[0]).address;
         auto it = heap_.find(handle);
-        if (it != heap_.end() && it->second.type_name == "array") {
-          it->second.data.push_back(
+        if (it != heap_.end() && it->second.is_array()) {
+          const auto prior = live_profile_ ? profileHeapBlockBytes(it->second) : 0;
+          it->second.array_push(
               canonical_pointer_value(it->second, args[1], "array__push"));
-          it->second.element_count++;
           // Match the GC statistics' logical heap slots, independently of
           // Aperture's typed payload bytes. Charge only a successful append.
           account_heap_allocation(total_allocated_bytes_,
                                   heap_element_stride(it->second.type_name));
+          if (live_profile_) {
+            const auto current = profileHeapBlockBytes(it->second);
+            if (current > prior)
+              account_heap_allocation(live_allocations_.bytes, current - prior);
+          }
           if (memory_profile_.enabled())
             memory_profile_.resize(
                 reinterpret_cast<const void *>(static_cast<std::uintptr_t>(handle)),
@@ -2630,11 +2650,11 @@ void VM::executeInstruction(const Instruction &instr) {
         int64_t handle = std::get<ArrayHandle>(args[0]).address;
         int64_t idx = std::holds_alternative<int64_t>(args[1]) ? std::get<int64_t>(args[1]) : 0;
         auto it = heap_.find(handle);
-        if (it != heap_.end() && it->second.type_name == "array" &&
-            idx >= 0 && idx < (int64_t)it->second.data.size()) {
-          pushStack(canonical_pointer_value(it->second, it->second.data[(size_t)idx], "array__get"));
+        if (it != heap_.end() && it->second.is_array() &&
+            idx >= 0 && idx < (int64_t)it->second.array_size()) {
+          pushStack(canonical_pointer_value(it->second, it->second.array_get((size_t)idx), "array__get"));
         } else {
-          pushStack(it != heap_.end() && it->second.type_name == "array"
+          pushStack(it != heap_.end() && it->second.is_array()
                         ? array_default_value(it->second) : Value(int64_t(0)));
         }
       } else {
@@ -2650,7 +2670,7 @@ void VM::executeInstruction(const Instruction &instr) {
       if (!args.empty() && std::holds_alternative<ArrayHandle>(args[0])) {
         int64_t handle = std::get<ArrayHandle>(args[0]).address;
         auto it = heap_.find(handle);
-        if (it != heap_.end() && it->second.type_name == "array") {
+        if (it != heap_.end() && it->second.is_array()) {
           pushStack((int64_t)it->second.element_count);
         } else {
           pushStack((int64_t)0);
@@ -2668,7 +2688,7 @@ void VM::executeInstruction(const Instruction &instr) {
       if (!args.empty() && std::holds_alternative<ArrayHandle>(args[0])) {
         int64_t handle = std::get<ArrayHandle>(args[0]).address;
         auto it = heap_.find(handle);
-        if (it != heap_.end() && it->second.type_name == "array") {
+        if (it != heap_.end() && it->second.is_array()) {
           pushStack((int64_t)it->second.element_count);
         } else {
           pushStack((int64_t)0);
@@ -2687,10 +2707,10 @@ void VM::executeInstruction(const Instruction &instr) {
         int64_t handle = std::get<ArrayHandle>(args[0]).address;
         int64_t idx = std::holds_alternative<int64_t>(args[1]) ? std::get<int64_t>(args[1]) : 0;
         auto it = heap_.find(handle);
-        if (it != heap_.end() && it->second.type_name == "array" &&
-            idx >= 0 && idx < (int64_t)it->second.data.size()) {
-          it->second.data[(size_t)idx] =
-              canonical_pointer_value(it->second, args[2], "array__set");
+        if (it != heap_.end() && it->second.is_array() &&
+            idx >= 0 && idx < (int64_t)it->second.array_size()) {
+          it->second.array_set((size_t)idx,
+              canonical_pointer_value(it->second, args[2], "array__set"));
         }
       }
       // A void call has no operand-stack result.
@@ -2711,7 +2731,7 @@ void VM::executeInstruction(const Instruction &instr) {
         } else if (std::holds_alternative<ArrayHandle>(v)) {
           int64_t handle = std::get<ArrayHandle>(v).address;
           auto it = heap_.find(handle);
-          if (it != heap_.end() && it->second.type_name == "array") {
+          if (it != heap_.end() && it->second.is_array()) {
             pushStack((int64_t)it->second.element_count);
           } else {
             pushStack((int64_t)0);
@@ -2775,7 +2795,7 @@ void VM::executeInstruction(const Instruction &instr) {
         int64_t ch = std::get<ArrayHandle>(coll).address;
         auto cit = heap_.find(ch);
         if (cit != heap_.end()) {
-          len = (int64_t)cit->second.data.size();
+          len = (int64_t)cit->second.array_size();
         }
       } else if (std::holds_alternative<ArrayValue>(coll)) {
         len = (int64_t)std::get<ArrayValue>(coll).elements.size();
@@ -2796,8 +2816,8 @@ void VM::executeInstruction(const Instruction &instr) {
       if (std::holds_alternative<ArrayHandle>(coll)) {
         int64_t ch = std::get<ArrayHandle>(coll).address;
         auto cit = heap_.find(ch);
-        if (cit != heap_.end() && idx >= 0 && idx < (int64_t)cit->second.data.size()) {
-          pushStack(cit->second.data[idx]);
+        if (cit != heap_.end() && idx >= 0 && idx < (int64_t)cit->second.array_size()) {
+          pushStack(cit->second.array_get(idx));
         } else {
           pushStack((int64_t)0);
         }
@@ -2829,8 +2849,8 @@ void VM::executeInstruction(const Instruction &instr) {
       } else if (std::holds_alternative<ArrayHandle>(coll)) {
         int64_t handle = std::get<ArrayHandle>(coll).address;
         auto it = heap_.find(handle);
-        if (it != heap_.end() && idx >= 0 && idx < (int64_t)it->second.data.size())
-          pushStack(it->second.data[idx]);
+        if (it != heap_.end() && idx >= 0 && idx < (int64_t)it->second.array_size())
+          pushStack(it->second.array_get(idx));
         else
           pushStack((int64_t)0);
       } else if (std::holds_alternative<std::string>(coll)) {
@@ -3326,7 +3346,7 @@ void VM::executeInstruction(const Instruction &instr) {
           metadata[2] == "1" && metadata[3] == "i64" && args.size() == 1) {
         const auto *handle = std::get_if<ArrayHandle>(&args[0]);
         const auto found = handle ? heap_.find(handle->address) : heap_.end();
-        if (found != heap_.end() && found->second.type_name == "array") {
+        if (found != heap_.end() && found->second.is_array()) {
           metadata[3] = "i32";
           metadata.push_back(found->second.element_type);
         }
@@ -3378,15 +3398,15 @@ void VM::executeInstruction(const Instruction &instr) {
       }
       const auto *handle = std::get_if<ArrayHandle>(&args[0]);
       const auto found = handle ? heap_.find(handle->address) : heap_.end();
-      if (found == heap_.end() || found->second.type_name != "array" ||
+      if (found == heap_.end() || !found->second.is_array() ||
           canonical_array_type(found->second.element_type) != contract.element)
         throw std::runtime_error("array intrinsic requires a matching typed array handle");
       auto &block = found->second;
       if (contract.operation == array_intrinsic_operation::length) {
-        if (block.data.size() > static_cast<std::size_t>(
+        if (block.array_size() > static_cast<std::size_t>(
                 std::numeric_limits<std::int32_t>::max()))
           throw std::runtime_error("array length exceeds the i32 range");
-        pushStack(static_cast<std::int64_t>(block.data.size()));
+        pushStack(static_cast<std::int64_t>(block.array_size()));
         return;
       }
       const auto index = integer(1);
@@ -3394,15 +3414,15 @@ void VM::executeInstruction(const Instruction &instr) {
           index > std::numeric_limits<std::int32_t>::max())
         throw std::runtime_error("array index is outside the i32 range");
       const bool in_bounds = index >= 0 &&
-          static_cast<std::uint64_t>(index) < block.data.size();
+          static_cast<std::uint64_t>(index) < block.array_size();
       if (contract.operation == array_intrinsic_operation::get) {
-        const auto value = in_bounds ? block.data[static_cast<std::size_t>(index)]
+        const auto value = in_bounds ? block.array_get(static_cast<std::size_t>(index))
                                      : array_default_value(block);
         pushStack(canonical_pointer_value(block, value, fn_name));
       } else {
         const auto value = canonical_pointer_value(block, args[2], fn_name);
         if (in_bounds)
-          block.data[static_cast<std::size_t>(index)] = value;
+          block.array_set(static_cast<std::size_t>(index), value);
       }
       return;
     }
@@ -3964,10 +3984,17 @@ void VM::executeInstruction(const Instruction &instr) {
     // output of each stream is capped so a runaway child cannot exhaust memory;
     // a program that cannot be started is a Result error, distinct from one that
     // ran and exited non-zero.
-    if (lib_name == "intrinsic" && fn_name == "process.run") {
-      // Two shapes reach this intrinsic: run(program, args, timeout) and
-      // run_wait(program, args) — the latter is the no-timeout convenience.
-      // Accept both; a missing timeout means wait forever.
+    if (lib_name == "intrinsic" &&
+        (fn_name == "process.run" || fn_name == "process.run_foreground")) {
+      // Two shapes reach the captured intrinsic: run(program, args, timeout)
+      // and run_wait(program, args) — the latter is the no-timeout
+      // convenience. Accept both; a missing timeout means wait forever.
+      // Only the captured variant accepts a timeout at all: a foreground
+      // application keeps the caller's standard streams and terminal process
+      // group, so there is nothing to drain and nothing to bound.
+      const bool foreground = fn_name == "process.run_foreground";
+      if (foreground && args.size() != 2)
+        throw std::runtime_error("process.run_foreground: expected 2 arguments");
       if (args.size() != 2 && args.size() != 3)
         throw std::runtime_error("process.run: expected 2 or 3 argument(s)");
       if (!std::holds_alternative<std::string>(args[0]))
@@ -4018,6 +4045,73 @@ void VM::executeInstruction(const Instruction &instr) {
         result.payloads.push_back(message);
         pushStack(result);
       };
+      if (foreground) {
+        argv.insert(argv.begin(), program);
+        if (program.empty() || std::any_of(argv.begin(), argv.end(),
+            [](const std::string &s) { return s.find('\0') != std::string::npos; })) {
+          push_error("process.run_foreground: invalid program or argument");
+          return;
+        }
+        std::cout.flush();
+        std::cerr.flush();
+        std::int64_t code = 0;
+#ifdef _WIN32
+        std::wstring command;
+        try {
+          command = nilbuild::detail::command_line(argv);
+        } catch (const std::exception &err) {
+          push_error(err.what());
+          return;
+        }
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
+                            0, nullptr, nullptr, &startup, &child)) {
+          const DWORD error = GetLastError();
+          push_error("process.run_foreground: cannot start '" + program +
+                     "': " + nilbuild::detail::last_error_message(error));
+          return;
+        }
+        CloseHandle(child.hThread);
+        DWORD status = 0;
+        const bool ok = WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                        GetExitCodeProcess(child.hProcess, &status);
+        CloseHandle(child.hProcess);
+        if (!ok) {
+          push_error("process.run_foreground: cannot read child exit status");
+          return;
+        }
+        code = status;
+#else
+        std::vector<char *> raw;
+        for (auto &arg : argv) raw.push_back(arg.data());
+        raw.push_back(nullptr);
+        pid_t child = 0;
+        const int error = posix_spawnp(&child, raw.front(), nullptr, nullptr,
+                                       raw.data(), environ);
+        if (error != 0) {
+          push_error("process.run_foreground: cannot start '" + program +
+                     "': " + std::strerror(error));
+          return;
+        }
+        int status = 0;
+        pid_t done;
+        do {
+          done = waitpid(child, &status, 0);
+        } while (done < 0 && errno == EINTR);
+        if (done < 0 || (!WIFEXITED(status) && !WIFSIGNALED(status))) {
+          push_error("process.run_foreground: cannot read child exit status");
+          return;
+        }
+        code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+#endif
+        EnumValue result;
+        result.variant_name = "Result::Ok";
+        result.payloads.push_back(code);
+        pushStack(result);
+        return;
+      }
       auto push_result = [&](std::int64_t exit_code, const std::string &out,
                              const std::string &err) {
         StructValue record;
@@ -4171,10 +4265,14 @@ void VM::executeInstruction(const Instruction &instr) {
         bool out_open = true, err_open = true;
         char buffer[4096];
         while (out_open || err_open) {
-          struct pollfd pfds[2];
-          int nfds = 0;
-          if (out_open) { pfds[nfds].fd = fds[0]; pfds[nfds].events = POLLIN; nfds++; }
-          if (err_open) { pfds[nfds].fd = fds[1]; pfds[nfds].events = POLLIN; nfds++; }
+          // Keep the stream indices stable when one pipe closes first.
+          // poll ignores a negative descriptor. Compacting this array would
+          // route remaining stderr to stdout and never retire the stderr fd.
+          constexpr int nfds = 2;
+          struct pollfd pfds[nfds] = {
+            {out_open ? fds[0] : -1, POLLIN, 0},
+            {err_open ? fds[1] : -1, POLLIN, 0},
+          };
           auto now = std::chrono::steady_clock::now();
           if (now >= drain_deadline) { drain_timed_out = true; break; }
           auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(drain_deadline - now).count();
@@ -5529,7 +5627,7 @@ void VM::executeInstruction(const Instruction &instr) {
         throw std::runtime_error("text.from_bytes: expected a live byte array");
       const auto &block = found->second;
       std::string result;
-      if (block.type_name == "bytes" && block.data.empty() &&
+      if (block.compact_bytes() && block.data.empty() &&
           block.element_count == block.byte_data.size()) {
         if (block.byte_data.size() > max_intrinsic_file_bytes)
           throw std::runtime_error("text.from_bytes: input exceeds size limit");
@@ -5561,6 +5659,7 @@ void VM::executeInstruction(const Instruction &instr) {
 
       HeapBlock block;
       block.type_name = "bytes";
+      block.element_type = "u8";
       block.element_count = subject.size();
       block.byte_data.assign(subject.begin(), subject.end());
       const int64_t handle = next_ptr_;
@@ -6332,6 +6431,7 @@ void VM::executeInstruction(const Instruction &instr) {
 
       HeapBlock block;
       block.type_name = "bytes";
+      block.element_type = "u8";
       block.element_count = byte_count;
       block.byte_data.resize(byte_count);
       if (byte_count != 0 &&
@@ -6526,6 +6626,7 @@ void VM::executeInstruction(const Instruction &instr) {
         snapshot.string_fields()["sha256"] = hash.finish();
         HeapBlock block;
         block.type_name = "bytes";
+        block.element_type = "u8";
         block.element_count = loaded.bytes.size();
         block.byte_data = std::move(loaded.bytes);
         const std::int64_t handle = next_ptr_;
@@ -6592,6 +6693,7 @@ void VM::executeInstruction(const Instruction &instr) {
 
       HeapBlock block;
       block.type_name = "bytes";
+      block.element_type = "u8";
       block.element_count = loaded.bytes.size();
       block.byte_data = std::move(loaded.bytes);
       const int64_t handle = next_ptr_;
@@ -7110,6 +7212,7 @@ void VM::executeInstruction(const Instruction &instr) {
       if (op == "configure") result = webview_.configure(text_arg(0));
       else if (op == "window") result = webview_.window(text_arg(0), word_arg(1), word_arg(2));
       else if (op == "mount") result = webview_.mount(ui_, word_arg(0));
+      else if (op == "browser") result = webview_.browser(word_arg(0), word_arg(1));
       else if (op == "show") result = webview_.show(word_arg(0));
       else if (op == "navigate") result = webview_.navigate(word_arg(0), text_arg(1));
       else if (op == "load_html") result = webview_.load_html(word_arg(0), text_arg(1));
@@ -7165,6 +7268,8 @@ void VM::executeInstruction(const Instruction &instr) {
       if (op == "window") result = ui_.window(text_arg(0), word_arg(1), word_arg(2));
       else if (op == "widget") result = ui_.widget(text_arg(0), word_arg(1), text_arg(2));
       else if (op == "grid_attach") result = ui_.grid_attach(word_arg(0), word_arg(1), word_arg(2), word_arg(3), word_arg(4), word_arg(5));
+      else if (op == "place_widget") result = ui_.place_widget(word_arg(0), word_arg(1), word_arg(2), word_arg(3), word_arg(4), word_arg(5));
+      else if (op == "raise_widget") result = ui_.raise_widget(word_arg(0));
       else if (op == "set_text") result = ui_.set_text(word_arg(0), text_arg(1));
       else if (op == "set_image") result = ui_.set_image(word_arg(0), text_arg(1));
       else if (op == "set_string") result = ui_.set_string(word_arg(0), text_arg(1), text_arg(2));
@@ -8739,6 +8844,7 @@ void VM::executeInstruction(const Instruction &instr) {
     // Find the heap block containing this pointer
     bool found = false;
     for (auto &[base_ptr, block] : heap_) {
+      if (block.compact_bytes()) continue;
       const bool byte_block = is_byte_heap_type(block.type_name);
       int64_t end_ptr = base_ptr + static_cast<int64_t>(
                                        byte_block ? block.element_count
@@ -8948,13 +9054,13 @@ void VM::executeInstruction(const Instruction &instr) {
       Value value = (int64_t)0;
 
       const auto exact = heap_.find(ptr);
-      if (array && exact != heap_.end() && exact->second.type_name == "array") {
+      if (array && exact != heap_.end() && exact->second.is_array()) {
         if (idx >= 0 &&
-            static_cast<std::size_t>(idx) < exact->second.data.size())
+            static_cast<std::size_t>(idx) < exact->second.array_size())
           value = canonical_pointer_value(exact->second,
-              exact->second.data[static_cast<std::size_t>(idx)], "GET_INDEX");
+              exact->second.array_get(static_cast<std::size_t>(idx)), "GET_INDEX");
         else {
-          bounds_fault("read from", idx, exact->second.data.size());
+          bounds_fault("read from", idx, exact->second.array_size());
           value = array_default_value(exact->second);
         }
       } else if (const auto current = findHeapPointer(ptr, true)) {
@@ -8998,13 +9104,13 @@ void VM::executeInstruction(const Instruction &instr) {
       int64_t idx = std::get<int64_t>(idx_val);
 
       const auto exact = heap_.find(ptr);
-      if (array && exact != heap_.end() && exact->second.type_name == "array") {
+      if (array && exact != heap_.end() && exact->second.is_array()) {
         if (idx >= 0 &&
-            static_cast<std::size_t>(idx) < exact->second.data.size())
-          exact->second.data[static_cast<std::size_t>(idx)] =
-              canonical_pointer_value(exact->second, val, "SET_INDEX");
+            static_cast<std::size_t>(idx) < exact->second.array_size())
+          exact->second.array_set(static_cast<std::size_t>(idx),
+              canonical_pointer_value(exact->second, val, "SET_INDEX"));
         else
-          bounds_fault("write to", idx, exact->second.data.size()); // then dropped, as specified
+          bounds_fault("write to", idx, exact->second.array_size()); // then dropped, as specified
       } else if (const auto current = findHeapPointer(ptr, true)) {
         const auto moved = moveHeapPointer(*current, idx, false);
         if (moved) {
@@ -9271,7 +9377,7 @@ void VM::executeInstruction(const Instruction &instr) {
       pushStack(static_cast<int64_t>(static_cast<std::uint32_t>(integer_word())));
     }
     else if (target_type == "u64") {
-      pushStack(static_cast<int64_t>(static_cast<std::uint64_t>(integer_word())));
+      pushStack(integer_word());
     }
     // Explicit integer narrowing retains low bits, matching scalar storage.
     // Floating inputs first use the checked signed-i64 intermediate above.
@@ -9753,7 +9859,7 @@ VM::findHeapPointer(int64_t pointer, bool allow_one_past) {
   // adjacent in the VM's virtual address space.
   if (const auto exact = heap_.find(pointer); exact != heap_.end()) {
     HeapBlock &block = exact->second;
-    if (block.type_name == "array" || block.type_name == "__iter" ||
+    if (block.is_array() || block.type_name == "__iter" ||
         (!allow_one_past && block.element_count == 0))
       return std::nullopt;
     return HeapPointerLocation{pointer, &block, 0,
@@ -9764,7 +9870,7 @@ VM::findHeapPointer(int64_t pointer, bool allow_one_past) {
     return std::nullopt;
   const auto address = static_cast<std::uint64_t>(pointer);
   for (auto &[base_pointer, block] : heap_) {
-    if (base_pointer < 0 || block.type_name == "array" ||
+    if (base_pointer < 0 || block.is_array() ||
         block.type_name == "__iter")
       continue;
 
@@ -9885,9 +9991,13 @@ void VM::storeHeapBlock(int64_t pointer, HeapBlock block) {
   const std::uint64_t bytes = heapBlockBytes(block);
   account_heap_allocation(total_allocated_bytes_, bytes);
   heap_[pointer] = std::move(block);
+  if (live_profile_) {
+    account_heap_allocation(live_allocations_.bytes, profileHeapBlockBytes(heap_.at(pointer)));
+    account_heap_allocation(live_allocations_.objects, 1);
+  }
   if (memory_profile_.enabled()) {
     const auto &stored = heap_.at(pointer);
-    const auto kind = stored.type_name == "array"
+    const auto kind = stored.is_array()
         ? "array<" + stored.element_type + ">"
         : stored.type_name == "__iter" ? std::string("iterator")
         : (pc_ < program_.size() && program_[pc_].op == Opcode::OWN_ALLOC

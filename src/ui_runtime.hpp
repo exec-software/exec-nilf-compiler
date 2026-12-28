@@ -7,6 +7,7 @@
 #include <memory>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace ny::webview { class Context; }
 namespace ny::ui {
@@ -57,6 +58,11 @@ public:
   // bar and take no part in layout.
   Result grid_attach(std::int64_t grid, std::int64_t child, std::int64_t column,
                      std::int64_t row, std::int64_t column_span, std::int64_t row_span);
+  // Linux free_area children are hidden until their first placement. Rectangles
+  // use logical pixels. Raising a child preserves focus and mounted content.
+  Result place_widget(std::int64_t area, std::int64_t child, std::int64_t x,
+                      std::int64_t y, std::int64_t width, std::int64_t height);
+  Result raise_widget(std::int64_t child);
   Result set_text(std::int64_t handle, const std::string &text);
   Result read_text(std::int64_t handle);
   // Loads a PNG or JPEG file into an image widget. The file is at most 32 MiB
@@ -102,6 +108,13 @@ public:
   Result read_number(std::int64_t handle, const std::string &property);
   // Button/checkbox activation uses the platform's actual control activation path.
   Result activate(std::int64_t handle);
+#ifdef __linux__
+  // Live debugger only. Stay on the owning thread and within this context.
+  bool live_pump();
+  Result live_handles(std::int64_t after, std::vector<std::int64_t> &ids);
+  Result live_input(std::int64_t handle, const std::string &action,
+                    const std::string &text = {}, std::int64_t number = 0);
+#endif
   // Nonblocking: pumps a bounded number of platform events, then snapshots one
   // event for this window. number==0 means no event, solely in this private ABI.
   Result poll(std::int64_t window);

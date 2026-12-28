@@ -2,6 +2,8 @@
 #include "array_intrinsic.hpp"
 #include "binding_reference.hpp"
 #include "codegen.hpp"
+#include "nil_import.hpp"
+#include "builtin_call.hpp"
 #include "concurrency_contract.hpp"
 #include "owned_contract.hpp"
 #include "diagnostics.hpp"
@@ -909,18 +911,7 @@ native_builtin_argument_count(const nil_module &mod, const std::string &name) {
     if (function.name == name)
       return std::nullopt;
   }
-  if (name == "println" || name == "alloc" || name == "free" ||
-      name == "read_i32" || name == "panic" || name == "ny__lang__core__panic" ||
-      name == "array__len" || name == "array__length" || name == "array__capacity" ||
-      name == "String__len" || name == "String__length") {
-    return 1;
-  }
-  if (name == "write_i32" || name == "array__push" || name == "array__get" ||
-      name == "array__reserve")
-    return 2;
-  if (name == "array__set" || name == "String__substr")
-    return 3;
-  return std::nullopt;
+  return native_builtin_arity(name);
 }
 
 static std::optional<std::size_t>
@@ -1579,7 +1570,7 @@ bool NativeCodegen::initialize() {
 #endif
   const std::string target_triple =
       cross_target ? llvm::Triple::normalize(impl_->requested_triple)
-                   : llvm::sys::getDefaultTargetTriple();
+                   : llvm::sys::getProcessTriple();
   std::string target_error;
   const llvm::Target *target =
       llvm::TargetRegistry::lookupTarget(target_triple, target_error);
@@ -1648,6 +1639,12 @@ bool NativeCodegen::initialize() {
 }
 
 bool NativeCodegen::generateModule(const nil_module &mod) {
+  for (const auto &fn : mod.functions) {
+    if (has_nil_import(fn.annotations)) {
+      std::cerr << "[NativeCodegen] " << unresolved_nil_import(fn.name) << "\n";
+      return false;
+    }
+  }
   diag_debug("[llvm] Generating module; structs=" +
              std::to_string(mod.structs.size()));
   if (!impl_->context || !impl_->module)
@@ -2822,7 +2819,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
 
       const std::string scalar_type = normalize_nil_type(field_type);
       if (scalar_type == "i32" || scalar_type == "i64" ||
-          scalar_type == "bool" || scalar_type == "u8") {
+          scalar_type == "bool" || unsigned_scalar_width(scalar_type)) {
         field_llvm_types.push_back(llvm::Type::getInt64Ty(ctx));
         continue;
       }
@@ -5266,15 +5263,16 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             ? (lhs->getType()->isFloatingPointTy() ||
                (rhs && rhs->getType()->isFloatingPointTy()) ? "f64" : "i64")
             : minstr.args.front();
-        if (type != "i32" && type != "i64" && type != "u8" &&
+        if (type != "i32" && type != "i64" && !unsigned_scalar_width(type) &&
             !(native_floating_type(type) && !bitwise)) {
           std::cerr << "[NativeCodegen] unsupported scalar arithmetic type '"
                     << type << "' in function '" << fn.name << "'\n";
           return false;
         }
         const bool floating = native_floating_type(type);
-        const bool unsigned_integer = type == "u8";
-        const unsigned width = type == "i32" ? 32 : unsigned_integer ? 8 : 64;
+        const unsigned unsigned_width = unsigned_scalar_width(type);
+        const bool unsigned_integer = unsigned_width != 0;
+        const unsigned width = unsigned_integer ? unsigned_width : type == "i32" ? 32 : 64;
         llvm::Value *shift_count = nullptr;
         if (floating) {
           lhs = type == "f32" ? impl_->roundToF32(lhs) : impl_->coerceToDouble(lhs);
@@ -5359,9 +5357,8 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             : impl_->builder->CreateAShr(lhs, rhs); break;
         default: break;
         }
-        // u8's existing ABI is a nonnegative integer word; keep the arithmetic
-        // itself at eight bits, then restore that canonical representation.
-        if (unsigned_integer)
+        // Operate at the declared width, then restore canonical word storage.
+        if (unsigned_integer && width < 64)
           result = impl_->builder->CreateZExt(result, llvm::Type::getInt64Ty(ctx));
         if (type == "f32") result = impl_->roundToF32(result);
         impl_->pushValue(result, type);
@@ -5479,7 +5476,13 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           return false;
         }
 
-        if (is_legacy_builtin && callee_name == "println") {
+        if (is_legacy_builtin && live_builtin(callee_name)) {
+          // A standalone native image has no live VM host.
+          const bool enabled = callee_name == "__nil_live_is_enabled";
+          impl_->pushValue(llvm::ConstantInt::get(
+              enabled ? llvm::Type::getInt1Ty(ctx) : llvm::Type::getInt32Ty(ctx),
+              0), enabled ? "bool" : "i32");
+        } else if (is_legacy_builtin && callee_name == "println") {
           auto printf_type = llvm::FunctionType::get(
               llvm::Type::getInt32Ty(ctx), {llvm::PointerType::getUnqual(ctx)},
               true);
@@ -6433,6 +6436,27 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
               {llvm::ConstantInt::get(ctx,
                                       llvm::APInt(32, static_cast<std::uint64_t>(*buffer_kind), false)),
                positive_count});
+        } else if (impl_->freestanding_entry) {
+          // A freestanding object has no libc, so calloc below would leave an
+          // undefined symbol a host must satisfy with a stub it should never
+          // need -- which is the whole reason a vessel's import surface is
+          // checked. Go through the region the host installs, exactly as
+          // string concatenation already does. nyrt_alloc zeroes the block it
+          // hands back, so the calloc contract is preserved rather than
+          // quietly relaxed.
+          auto *runtime_type =
+              llvm::FunctionType::get(llvm::PointerType::getUnqual(ctx),
+                                      {llvm::Type::getInt64Ty(ctx)}, false);
+          auto runtime =
+              impl_->module->getOrInsertFunction("nyrt_alloc", runtime_type);
+          // The element-count check above bounds this product, so one
+          // multiplication cannot overflow the size the region is asked for.
+          auto *total = impl_->builder->CreateMul(
+              positive_count,
+              llvm::ConstantInt::get(ctx, llvm::APInt(64, stride, false)),
+              "ny.alloc.size");
+          pointer = impl_->builder->CreateCall(runtime_type,
+                                               runtime.getCallee(), {total});
         } else {
           auto *calloc_type = llvm::FunctionType::get(
               llvm::PointerType::getUnqual(ctx),
@@ -6467,6 +6491,15 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           auto runtime = impl_->module->getOrInsertFunction("nyrt_buffer_free",
                                                             runtime_type);
           impl_->builder->CreateCall(runtime_type, runtime.getCallee(), {ptr});
+        } else if (impl_->freestanding_entry) {
+          // The freestanding region is a bump pointer released as a whole by
+          // nyrt_context_end, so an individual release has nothing to call and
+          // importing libc's free would defeat the point. Accepting the
+          // instruction and emitting nothing keeps one source compiling for
+          // both targets: a program still says deallocate, and the region
+          // still returns to empty when the context ends, which the
+          // freestanding contract test asserts.
+          (void)ptr;
         } else {
           auto *free_type = llvm::FunctionType::get(
               llvm::Type::getVoidTy(ctx), {llvm::PointerType::getUnqual(ctx)},
@@ -6755,12 +6788,13 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             return false;
           }
 
+          const unsigned unsigned_width = unsigned_scalar_width(normalized_target);
           if (normalized_target != "bool" && normalized_target != "i32" &&
-              normalized_target != "i64" && normalized_target != "u8" &&
+              normalized_target != "i64" && !unsigned_scalar_width(normalized_target) &&
               !target_is_float) {
             std::cerr << "[NativeCodegen] CAST: unsupported scalar target '"
                       << target_type
-                      << "'; supported targets are bool, i32, i64, u8, f32, f64\n";
+                      << "'; supported targets are bool, i32, i64, u8, u16, u32, u64, f32, f64\n";
             return false;
           }
 
@@ -6835,41 +6869,21 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                   val, llvm::Type::getInt64Ty(ctx), "ny.cast.integer_word");
               src_ty = val->getType();
             }
-            if (normalized_target == "u8") {
-              llvm::Value *word = nullptr;
-              if (src_ty->isIntegerTy()) {
-                word = src_ty->isIntegerTy(64)
-                           ? val
-                           : impl_->builder->CreateZExtOrTrunc(
-                                 val, llvm::Type::getInt64Ty(ctx),
-                                 "ny.cast.u8.source");
-              } else {
-                std::cerr << "[NativeCodegen] cannot cast value to "
-                          << target_type << " in function '" << fn.name
-                          << "'\n";
-                return false;
-              }
-              impl_->pushValue(
-                  impl_->builder->CreateAnd(
-                      word,
-                      llvm::ConstantInt::get(
-                          ctx, llvm::APInt(64, 255, false)),
-                      "ny.cast.u8"),
-                  normalized_target);
-              break;
-            }
-
-            llvm::Type *dest_llvm_ty = llvm::Type::getInt64Ty(ctx);
-            if (normalized_target == "i32")
-              dest_llvm_ty = llvm::Type::getInt32Ty(ctx);
-
             if (src_ty->isIntegerTy()) {
-              if (src_ty != dest_llvm_ty) {
-                impl_->pushValue(impl_->castInteger(val, dest_llvm_ty),
-                                 normalized_target);
-              } else {
-                impl_->pushValue(val, normalized_target);
+              // NIL carries unsigned casts in an i64 word. Widen signed
+              // sources before masking, so i32(-1) as u64 retains all 64
+              // bits. castInteger zero-extends i1 predicates.
+              auto *dest = normalized_target == "i32"
+                               ? llvm::Type::getInt32Ty(ctx)
+                               : llvm::Type::getInt64Ty(ctx);
+              auto *converted = impl_->castInteger(val, dest);
+              if (unsigned_width && unsigned_width < 64) {
+                auto *mask = llvm::ConstantInt::get(
+                    ctx, llvm::APInt::getLowBitsSet(64, unsigned_width));
+                converted = impl_->builder->CreateAnd(
+                    converted, mask, "ny.cast." + normalized_target);
               }
+              impl_->pushValue(converted, normalized_target);
             } else {
               std::cerr << "[NativeCodegen] cannot cast value to "
                         << target_type << " in function '" << fn.name << "'\n";
@@ -7950,8 +7964,30 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
               return normalized;
             return {};
           };
+          // A typed pointer may cross as an argument, so that a program can
+          // hand a host routine a buffer it owns and controls the lifetime of.
+          // It may not cross as a result: who owns returned storage, and for
+          // how long, is a separate decision this profile does not make. See
+          // NIL-0040.
+          //
+          // Deliberately `ptr<T>` and not `array<T>`. A native array is a
+          // runtime descriptor carrying its element kind and stride and traced
+          // by the collector, so passing one would hand the host an opaque
+          // runtime object rather than bytes, and would bind the host to the
+          // runtime ABI. A pointer is a plain address, which is what a host
+          // routine can actually read.
+          auto host_parameter_kind = [&host_kind](
+                                         const std::string &type) -> std::string {
+            const std::string normalized = normalize_nil_type(type);
+            if (normalized.rfind("ptr<", 0) == 0 && normalized.back() == '>')
+              return "pointer";
+            return host_kind(normalized);
+          };
           auto host_type = [&](const std::string &kind) -> llvm::Type * {
-            if (kind == "text")
+            // Opaque pointers make a text and a typed pointer the same machine
+            // type; they stay separate kinds so the check above can keep
+            // refusing a pointer result.
+            if (kind == "text" || kind == "pointer")
               return llvm::PointerType::getUnqual(ctx);
             if (kind == "f64")
               return llvm::Type::getDoubleTy(ctx);
@@ -7973,12 +8009,13 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           std::vector<std::string> parameter_kinds(declared_count, "i64");
           if (has_parameter_types) {
             for (std::size_t index = 0; index < declared_count; ++index) {
-              parameter_kinds[index] = host_kind(minstr.args[4 + index]);
+              parameter_kinds[index] =
+                  host_parameter_kind(minstr.args[4 + index]);
               if (parameter_kinds[index].empty()) {
                 std::cerr << "[NativeCodegen] host symbol '" << func_name
                           << "' takes '" << minstr.args[4 + index]
                           << "', which is outside the supported host profile "
-                             "of i64, f64 and text, in function '"
+                             "of i64, f64, text and ptr<T>, in function '"
                           << fn.name << "'\n";
                 return false;
               }
@@ -7994,7 +8031,8 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                         << "'\n";
               return false;
             }
-            const std::string actual = host_kind(impl_->nilType(value));
+            const std::string actual =
+                host_parameter_kind(impl_->nilType(value));
             const std::string &expected = parameter_kinds[position];
             // Without a declared parameter list the operand's own kind is the
             // only statement available, and it must still be one this profile
@@ -8004,7 +8042,9 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
               std::cerr << "[NativeCodegen] host symbol '" << func_name
                         << "' received an operand of type '"
                         << impl_->nilType(value) << "' where '"
-                        << (has_parameter_types ? expected : std::string{"i64, f64 or text"})
+                        << (has_parameter_types
+                                ? expected
+                                : std::string{"i64, f64, text or ptr<T>"})
                         << "' was required in function '"
                         << fn.name << "'\n";
               return false;
@@ -9139,7 +9179,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         const auto type = minstr.args.empty() ? (actual == "bool" ? "i64" : actual)
                                              : scalar_text_type(minstr.args[0]);
         const auto integer_type = [](const std::string &name) {
-          return name == "i32" || name == "i64" || name == "u8" || name == "bool";
+          return name == "i32" || name == "i64" || unsigned_scalar_width(name) || name == "bool";
         };
         if (!value || minstr.args.size() > 1 || !supports_scalar_text(type) ||
             !supports_scalar_text(actual) ||
@@ -9161,7 +9201,12 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         } else if (integer_type(type) && value->getType()->isIntegerTy()) {
           argument_type = llvm::Type::getInt64Ty(ctx);
           value = impl_->coerceToI64(value);
-          symbol = type == "bool" ? "nyrt_text_bool" : "nyrt_text_i64";
+          const unsigned width = minstr.args.empty() ? 0 : unsigned_scalar_width(type);
+          if (width && width < 64)
+            value = impl_->builder->CreateAnd(value, llvm::ConstantInt::get(
+                ctx, llvm::APInt::getLowBitsSet(64, width)), "ny.text.unsigned");
+          symbol = type == "bool" ? "nyrt_text_bool" :
+                   width == 64 ? "nyrt_text_u64" : "nyrt_text_i64";
         } else {
           std::cerr << "[NativeCodegen] TO_STRING scalar storage disagrees with metadata\n";
           return false;
@@ -9942,6 +9987,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_webview_v1_configure", &nyrt_webview_v1_configure);
   expose_runtime_symbol("nyrt_webview_v1_window", &nyrt_webview_v1_window);
   expose_runtime_symbol("nyrt_webview_v1_mount", &nyrt_webview_v1_mount);
+  expose_runtime_symbol("nyrt_webview_v1_browser", &nyrt_webview_v1_browser);
   expose_runtime_symbol("nyrt_webview_v1_show", &nyrt_webview_v1_show);
   expose_runtime_symbol("nyrt_webview_v1_poll", &nyrt_webview_v1_poll);
   expose_runtime_symbol("nyrt_webview_v1_release_event", &nyrt_webview_v1_release_event);
@@ -9981,6 +10027,8 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_ui_v1_window", &nyrt_ui_v1_window);
   expose_runtime_symbol("nyrt_ui_v1_widget", &nyrt_ui_v1_widget);
   expose_runtime_symbol("nyrt_ui_v1_grid_attach", &nyrt_ui_v1_grid_attach);
+  expose_runtime_symbol("nyrt_ui_v1_place_widget", &nyrt_ui_v1_place_widget);
+  expose_runtime_symbol("nyrt_ui_v1_raise_widget", &nyrt_ui_v1_raise_widget);
   expose_runtime_symbol("nyrt_ui_v1_set_text", &nyrt_ui_v1_set_text);
   expose_runtime_symbol("nyrt_ui_v1_set_image", &nyrt_ui_v1_set_image);
   expose_runtime_symbol("nyrt_ui_v1_set_string", &nyrt_ui_v1_set_string);
@@ -10038,6 +10086,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_panic", &nyrt_panic);
   expose_runtime_symbol("nyrt_text_substr", &nyrt_text_substr);
   expose_runtime_symbol("nyrt_text_i64", &nyrt_text_i64);
+  expose_runtime_symbol("nyrt_text_u64", &nyrt_text_u64);
   expose_runtime_symbol("nyrt_text_f64", &nyrt_text_f64);
   expose_runtime_symbol("nyrt_text_bool", &nyrt_text_bool);
   expose_runtime_symbol("nyrt_bool_i64", &nyrt_bool_i64);

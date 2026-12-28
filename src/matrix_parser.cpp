@@ -73,8 +73,8 @@ const char *machine_nil_type(kw word) {
 const char *rejected_machine_reason(kw word) {
   switch (word) {
   case kw::unsigned_:
-    return "NIL's only unsigned type is 'byte'; u16, u32 and u64 have no "
-           "cross-route implementation";
+    return "use 'override unsigned short', 'override unsigned integer' or "
+           "'override unsigned long' for a fixed width";
   case kw::decimal:
     return "NIL has no fixed-point type";
   case kw::short_:
@@ -188,7 +188,8 @@ static bool unchanged_source_lines(
 }
 
 parser::parser(const std::string &source, const parser_options &opts)
-    : filename_(opts.filename), processed_source_(source), signature_cursor_(opts.signature_cursor) {
+    : filename_(opts.filename), processed_source_(source),
+      load_inline_hive_(opts.load_inline_hive), signature_cursor_(opts.signature_cursor) {
   std::vector<std::pair<std::size_t, std::size_t>> source_offsets;
   if (opts.enable_preprocessor) {
     auto preprocessing = opts.preproc_options;
@@ -399,6 +400,15 @@ void parser::register_declaration_name(const token &name) {
         "Matrix names fold case and separators, so these are one name; rename one declaration");
 }
 
+std::string parser::resolve_constructor_name(const std::string &written) const {
+  // A value binding may share the folded key of an imported type. Only a
+  // type declared on this page can supply a different constructor spelling.
+  if (written.find('.') != std::string::npos || written.find("::") != std::string::npos)
+    return nil_path(written);
+  const auto type = declared_types_.find(fold_key(written));
+  return nil_symbol(type == declared_types_.end() ? written : type->second);
+}
+
 std::string parser::resolve_name(const std::string &written) const {
   // A QUALIFIED name is a path: its dots normalise to '::', because Ny's
   // module declaration does the same and NIL identity uses '::'. A book-local
@@ -565,7 +575,7 @@ bool parser::report_foreign_keyword(const token &at) {
       {"u8", "'override byte' -- 'u8' is the Ny spelling"},
       {"f32", "'override single' -- 'f32' is the Ny spelling"},
       {"f64", "'floating', or 'override double' -- 'f64' is the Ny spelling"},
-      {"uint", "unsigned widths beyond 'override byte' are not available"},
+      {"uint", "'override unsigned integer' for exactly 32 bits"},
       {"float", "'floating'"},
       {"string", "'text'"},
       {"str", "'text'"},
@@ -692,6 +702,14 @@ std::optional<std::string> parser::parse_type() {
   }
 
   if (match(kw::override)) {
+    if (match(kw::unsigned_)) {
+      if (match(kw::short_)) return std::string("u16");
+      if (match(kw::integer)) return std::string("u32");
+      if (match(kw::long_)) return std::string("u64");
+      error(peek(), "'override unsigned' requires a width",
+            "use short, integer or long after unsigned, or write 'override byte'");
+      return std::nullopt;
+    }
     const token &machine = peek();
     if (const char *reason = rejected_machine_reason(machine.word)) {
       error(machine,
@@ -899,22 +917,10 @@ std::shared_ptr<ny::ast_decl> parser::parse_read() {
                                                  true, line);
   }
 
-  // Distinguish 'read a, b from book' from 'read book [as alias]' by looking
-  // for a ',' or a 'from' before any dot.
-  size_t probe = pos_;
-  bool selective = false;
-  while (probe < tokens_.size()) {
-    const token &t = tokens_[probe];
-    if (t.kind == matrix::token_kind::comma) { selective = true; break; }
-    if (t.is(kw::from)) { selective = true; break; }
-    if (t.kind == matrix::token_kind::dot ||
-        t.kind == matrix::token_kind::statement_end ||
-        t.is(kw::as) || t.kind == matrix::token_kind::end_of_file)
-      break;
-    ++probe;
-  }
-
-  if (selective) {
+  // A selective read must have a comma or "from" immediately after its
+  // first name. Scanning ahead can mistake an argument list in the next
+  // paragraph for a selector when newlines are implicit.
+  if (peek(1).kind == matrix::token_kind::comma || peek(1).is(kw::from)) {
     std::vector<std::string> names;
     do {
       if (!peek().is_name()) {
@@ -1626,6 +1632,32 @@ std::shared_ptr<ny::ast_program> parser::parse_program() {
   while (!at_end()) {
     skip_terminators();
     if (at_end()) break;
+    if (check_word("inline") && check_word("hive", 1) &&
+        !peek().escaped_identifier && !peek(1).escaped_identifier) {
+      const auto keyword = advance();
+      advance();
+      if (!check(matrix::token_kind::string_literal)) {
+        error(peek(), "expected a quoted .hvb path after 'inline hive'");
+        break;
+      }
+      const auto path = advance();
+      if (!check(matrix::token_kind::statement_end) && !at_end() && peek().line == path.line) {
+        error(peek(), "expected the end of the inline hive declaration");
+        break;
+      }
+      if (!load_inline_hive_) {
+        error(keyword, "inline hive requires a source loader");
+        break;
+      }
+      const auto fragment = load_inline_hive_(path.lexeme, keyword.line);
+      if (!fragment) break;
+      for (const auto &declaration : fragment->declarations) {
+        const auto &fn = static_cast<const ny::ast_function_decl &>(*declaration);
+        declared_.emplace(fold_key(fn.name), fn.name);
+        program->declarations.push_back(declaration);
+      }
+      continue;
+    }
     const size_t before = pos_;
     if (auto decl = parse_declaration())
       program->declarations.push_back(decl);
@@ -1992,7 +2024,7 @@ std::shared_ptr<ny::ast_stmt> parser::parse_raise() {
        peek(1).kind == matrix::token_kind::statement_end ||
        peek(1).line != peek().line)) {
     const int payload_line = peek().line;
-    const std::string type_name = resolve_name(parse_dotted_name());
+    const std::string type_name = resolve_constructor_name(parse_dotted_name());
     std::vector<std::pair<std::string, ny::ast_expr_ptr>> fields;
     if (match(kw::with)) {
       do {
@@ -3379,6 +3411,21 @@ ny::ast_expr_ptr parser::parse_primary() {
     return receiver;
   }
 
+  // Keep explicitly declared receivers and escaped identifiers available
+  // for ordinary member calls. The intrinsic uses Matrix's usual with clause.
+  if (start.is_name() && start.key == "hotreload" && !start.escaped_identifier &&
+      !declared_.count(start.key) && peek(1).kind == matrix::token_kind::dot &&
+      peek(2).is_name() && !peek(2).escaped_identifier && peek(3).is(kw::with) &&
+      (check_word("point", 2) || check_word("version", 2) ||
+       check_word("run", 2) || check_word("isenabled", 2))) {
+    const auto method = check_word("isenabled", 2) ? "is_enabled" : peek(2).key;
+    advance(); advance(); advance(); advance();
+    std::vector<std::string> labels;
+    std::vector<std::size_t> starts;
+    auto args = parse_with_arguments(labels, starts);
+    return std::make_shared<ny::ast_hotreload_expr>(method, std::move(args), line);
+  }
+
   if (start.is_name()) {
     // In EXPRESSION position a dot is member access, so only a book-qualified
     // reference may swallow dots into one identifier. '::' is the
@@ -3721,7 +3768,7 @@ ny::ast_expr_ptr parser::parse_build() {
     expected_name("after 'build'");
     return nullptr;
   }
-  const std::string type_name = resolve_name(parse_dotted_name());
+  const std::string type_name = resolve_constructor_name(parse_dotted_name());
 
   // 'build envelope of number with ...' carries explicit type arguments.
   std::vector<std::string> type_args;
