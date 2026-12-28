@@ -1064,10 +1064,19 @@ submission_value VM::snapshotPureValue(const Value &value, const std::string &ty
 
 VM::VM() : pc_(0) {}
 
-VM::~VM() noexcept {
+VM::~VM() noexcept { clearInvocationResources(); }
+
+void VM::clearInvocationResources() noexcept {
+  // UI teardown detaches mounted views. Keep application locks until their
+  // providers have finished closing, including when a paused VM is destroyed.
+  ui_.clear();
+  game_.reset();
+  webview_.clear();
+  display_.clear();
   file_locks_.clear();
   cancelKeyringOperations();
   closeOpenSockets();
+  resolutions_.clear();
 }
 
 void VM::beginMemoryProfile() {
@@ -1081,14 +1090,7 @@ void VM::beginMemoryProfile() {
 bool VM::finishMemoryProfile(const char *status, bool completed) noexcept {
   // This hook runs at every invocation terminal, even without profiling.
   // Paused debugger steps retain their UI until completion/reset.
-  ui_.clear();
-  game_.reset();
-  file_locks_.clear();
-  webview_.clear();
-  display_.clear();
-  cancelKeyringOperations();
-  closeOpenSockets();
-  resolutions_.clear();
+  clearInvocationResources();
   if (!memory_profile_started_ || memory_profile_finished_)
     return true;
   memory_profile_finished_ = true;

@@ -8,6 +8,8 @@ An embedded view can work with temporary storage. A browser needs to
 select a persistent website profile before its engine creates the view.
 An older provider only knows how to mount ordinary views. Falling back to
 that operation would report success and lose continuity on restart.
+If the VM releases the application's lock before the provider finishes
+closing, another instance can start changing storage during teardown.
 
 ## Decision
 
@@ -28,6 +30,12 @@ allocation, event ownership and parent teardown path. The application
 coordinates exclusive access to an existing private directory. The provider
 validates the storage and controls the lifetime of its engine state.
 
+Use one cleanup path for invocation termination and VM destruction.
+On the owning thread, detach the UI first, reset the game context, then
+close WebView and display providers before releasing any remaining file
+locks. This matches the native provider ordering. A paused VM keeps
+its resources until execution ends, it is reset or the host destroys it.
+
 ## Tradeoffs
 
 The runtime cannot promise durable storage on its own. It does not open
@@ -36,6 +44,10 @@ Separating the request from the base table keeps older binaries usable
 and leaves browser navigation, permissions and the default mount unchanged.
 Other platforms return an unsupported result.
 
+Keeping all invocation locks through provider shutdown can extend contention
+for unrelated files. It avoids guessing which lock belongs to a provider.
+Applications that explicitly release locks still control their lifetime.
+
 ## Verification
 
 Use the matching framework branch and build with Djinn. Run
@@ -43,4 +55,6 @@ Use the matching framework branch and build with Djinn. Run
 with GTK4, Xvfb and LLVM. Exercise the old symbol alone, UTF-8 transfer,
 rejection before dispatch, provider failure and a successful retry.
 Verify that mixed views share the 32-window limit and release their slots.
+In `nil.durable-vm-lifecycle`, try to acquire the lock independently during
+provider destruction and again after VM cleanup. Only the latter can succeed.
 Use a real provider and a separate application restart to test persistence.
