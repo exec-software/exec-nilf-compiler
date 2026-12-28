@@ -6033,7 +6033,10 @@ public:
         }
         push_instr("STR_CONCAT", {}, e.line);
       };
-      const auto file = assertion.source_file.empty() ? out_fn.source_file : assertion.source_file;
+      const auto &source = assertion.source_file.empty() ? out_fn.source_file : assertion.source_file;
+      const auto &names = cg_.options_.library_source_names;
+      const auto found = names.find(source);
+      const auto &file = found == names.end() ? source : found->second;
       text(file + ":" + std::to_string(e.line) + ": assertion failed: assert." + assertion.method + "; actual=");
       append_value(0);
       append_text("; expected=");

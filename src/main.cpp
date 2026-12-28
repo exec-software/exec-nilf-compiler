@@ -1998,6 +1998,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
   }
 
+  ny::codegen_options opts;
   std::string library_module_name;
   std::vector<ny::nil_embedded_source> library_sources;
   std::vector<std::string> library_dependencies;
@@ -2048,6 +2049,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
                   << logical_name << "\n";
         return 1;
       }
+      opts.library_source_names.emplace(source_unit.path, logical_name);
       library_sources.push_back({logical_name, source_unit.source});
       for (const auto &fragment : source_unit.fragments) {
         const auto entry = hive::fragment_entry(logical_name, fragment.path);
@@ -2094,7 +2096,6 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
               });
   }
 
-  ny::codegen_options opts;
   opts.include_source_debug = source_debug;
   opts.emit_context_registration = !no_context_registration;
   if (compile_tests || list_tests) opts.mode = ny::build_mode::test_mode;
