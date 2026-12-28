@@ -945,6 +945,12 @@ std::int32_t nyrt_webview_v1_mount_profile(std::int64_t parent, const char *dire
     return context.webview.mount_profile(context.ui, parent, webview_text_argument(directory));
   });
 }
+std::int32_t nyrt_webview_v1_download(std::int64_t handle, std::int64_t command,
+    std::int64_t transfer, const char *path, const char **value, const char **error) noexcept {
+  return webview_text_result(value, error, [&] {
+    return context.webview.download(handle, command, transfer, webview_text_argument(path));
+  });
+}
 std::int32_t nyrt_webview_v1_browser(std::int64_t handle, std::int64_t command, const char **value, const char **error) noexcept {
   return webview_text_result(value, error, [&] { return context.webview.browser(handle, command); });
 }

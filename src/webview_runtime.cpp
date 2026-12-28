@@ -246,6 +246,49 @@ Result Context::mount_impl(ui::Context &ui, std::int64_t parent, const std::stri
   return failure("mounted WebViews are unavailable on this platform");
 #endif
 }
+Result Context::download(std::int64_t window, std::int64_t command,
+                         std::int64_t transfer, const std::string &path) {
+  if (auto state = impl_->check(); !state) return state;
+  const auto native = impl_->native_window(window);
+  if (!native) return failure("invalid or closed window handle");
+#ifdef __linux__
+  constexpr std::int64_t enable = 1, poll = 2, accept = 3, cancel = 4;
+  switch (command) {
+  case enable:
+  case poll:
+    if (transfer != 0 || !path.empty())
+      return failure("download enable and poll require zero transfer and empty path");
+    break;
+  case accept:
+    if (transfer <= 0 || path.empty() || path.front() != '/' || !valid_text(path))
+      return failure("download acceptance requires a positive transfer and an absolute UTF-8 path without NUL");
+    break;
+  case cancel:
+    if (transfer <= 0 || !path.empty())
+      return failure("download cancellation requires a positive transfer and empty path");
+    break;
+  default:
+    return failure("unknown download command");
+  }
+  // A separate symbol keeps the provider's v1 table and permissions unchanged.
+  using Download = void (NILWV_CALL *)(nilwv_context_v1 *, std::int64_t,
+      std::int64_t, std::int64_t, nilwv_text_v1, nilwv_result_v1 *);
+  const auto invoke = extension<Download>(impl_->path, "nilwebview_provider_v1_download");
+  if (!invoke) return failure("this provider does not support approved downloads");
+  auto result = impl_->call([&](auto *out) {
+    invoke(impl_->context, native, command, transfer, view(path), out);
+  });
+  if (!result) return result;
+  if (result.number != 0 || (command != poll && !result.text.empty()))
+    return impl_->protocol();
+  // Event text is borrowed only during the call and is already copied above.
+  return result;
+#else
+  (void)command; (void)transfer; (void)path;
+  return failure("approved downloads are unavailable on this platform");
+#endif
+}
+
 Result Context::browser(std::int64_t window, std::int64_t command) {
   if (auto state = impl_->check(); !state) return state;
   const auto native = impl_->native_window(window);

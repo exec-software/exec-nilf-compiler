@@ -10093,6 +10093,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_webview_v1_window", &nyrt_webview_v1_window);
   expose_runtime_symbol("nyrt_webview_v1_mount", &nyrt_webview_v1_mount);
   expose_runtime_symbol("nyrt_webview_v1_mount_profile", &nyrt_webview_v1_mount_profile);
+  expose_runtime_symbol("nyrt_webview_v1_download", &nyrt_webview_v1_download);
   expose_runtime_symbol("nyrt_webview_v1_browser", &nyrt_webview_v1_browser);
   expose_runtime_symbol("nyrt_webview_v1_show", &nyrt_webview_v1_show);
   expose_runtime_symbol("nyrt_webview_v1_poll", &nyrt_webview_v1_poll);
