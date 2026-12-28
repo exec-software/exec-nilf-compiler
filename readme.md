@@ -30,7 +30,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [NIL-0036: A multi-payload variant binds a tuple that cannot be read](docs/design/NIL-0036-multi-payload-variant-patterns.md)
 - [NIL-0093: executable context is artifact self-description](docs/design/NIL-0093-executable-context.md)
 - [NIL-0196 — Portable assertion paths in compiled libraries](docs/design/NIL-0196-library-assertion-paths.md)
-- [NIL-0210 — Preserve typed values across desktop runtime calls](docs/design/NIL-0210-desktop-runtime.md)
+- [NIL-0220 — Preserve typed values across desktop runtime calls](docs/design/NIL-0220-desktop-runtime.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package

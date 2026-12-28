@@ -1,4 +1,4 @@
-# NIL-0210 — Preserve typed values across desktop runtime calls
+# NIL-0220 — Preserve typed values across desktop runtime calls
 
 - **Status** Proposed for the compiler and VM component.
 - **Scope** The Matrix front end, shared Ny code generator, NIL loader and hosted runtime.
@@ -53,7 +53,7 @@ dependencies for consumers that do not need them.
 ## Verification
 
 From a framework checkout with this component and the matching standard
-library, configure the Linux desktop options in NIL-0214 and build the
+library, configure the Linux desktop options in NIL-0226 and build the
 compiler, interpreter, assembler, linker and runtime test targets. Run
 `ctest --test-dir build --output-on-failure -R 'ny.global-contract|matrix.expression-joins|nil.calendar-conversion|nil.webview|^io[.]|^process[.]|^net[.]'`.
 Run `python3 -B nilstd/tests/desktop/run.py build/bin` as well.
