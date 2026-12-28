@@ -2862,6 +2862,69 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
   }
 }
 
+std::int32_t nyrt_list_rooted_directory_v1(
+    std::int32_t verified, const char *root, const char *identity,
+    const char *relative, std::int64_t maximum_entries,
+    std::uint32_t name_slot, std::uint32_t kind_slot, std::uint32_t size_slot,
+    std::uint32_t modified_slot, void **entries_out, const char **error_out) noexcept {
+  if (entries_out) *entries_out = nullptr;
+  if (error_out) *error_out = nullptr;
+  const auto invalid = [&] {
+    set_error(error_out, verified ? "file.list_verified_rooted_directory: invalid arguments"
+                                  : "file.list_rooted_directory: invalid arguments");
+    return 0;
+  };
+  if (!entries_out || !root || !relative || maximum_entries < 0 ||
+      (verified != 0 && verified != 1) ||
+      (verified ? !identity || !*identity : identity != nullptr))
+    return invalid();
+
+  // The compiler resolves field names. Only accept a permutation of four
+  // word slots, never arbitrary byte offsets into a managed record.
+  bool seen[4] = {};
+  for (auto slot : {name_slot, kind_slot, size_slot, modified_slot}) {
+    if (slot >= 4 || seen[slot]) return invalid();
+    seen[slot] = true;
+  }
+  try {
+    auto listed = ny::detail::list_rooted_directory_utf8(
+        root, relative, static_cast<std::uint64_t>(maximum_entries), verified ? identity : "");
+    if (!listed.ok) {
+      set_error(error_out, listed.error);
+      return 0;
+    }
+    const auto failed = [&] {
+      set_error(error_out, verified
+          ? "file.list_verified_rooted_directory: could not allocate the directory list"
+          : "file.list_rooted_directory: could not allocate the directory list");
+      return 0;
+    };
+    // As for other runtime arrays, collection runs at generated safepoints.
+    // Publish the typed array only after all rows and their text are owned.
+    auto *array = make_array(NYRT_ARRAY_RECORD, listed.entries.size(),
+                             "nil::std::io::RootedDirectoryEntry");
+    if (!array) return failed();
+    for (std::size_t i = 0; i < listed.entries.size(); ++i) {
+      const auto &entry = listed.entries[i];
+      const auto *name = own_string(entry.name);
+      const auto *kind = own_string(entry.kind);
+      auto *row = static_cast<std::uint64_t *>(allocate_owned(4 * sizeof(std::uint64_t)));
+      if (!name || !kind || !row) return failed();
+      row[name_slot] = reinterpret_cast<std::uintptr_t>(name);
+      row[kind_slot] = reinterpret_cast<std::uintptr_t>(kind);
+      row[size_slot] = static_cast<std::uint64_t>(entry.size);
+      row[modified_slot] = static_cast<std::uint64_t>(entry.modified_ms);
+      store_value(*array, i, reinterpret_cast<std::uintptr_t>(row));
+    }
+    *entries_out = array;
+    return 1;
+  } catch (...) {
+    set_error(error_out, verified ? "file.list_verified_rooted_directory: host operation failed"
+                                  : "file.list_rooted_directory: host operation failed");
+    return 0;
+  }
+}
+
 std::int32_t nyrt_inspect_rooted_directory_v1(
     const char *root, const char **path_out, const char **identity_out,
     const char **error_out) noexcept {
@@ -2952,6 +3015,59 @@ std::int32_t nyrt_read_verified_rooted_snapshot_v1(
     const char **sha256_out, const char **error_out) noexcept {
   return read_rooted_snapshot_impl(true, root, identity, relative, maximum_bytes,
                                    bytes_out, modified_ms_out, sha256_out, error_out);
+}
+
+std::int32_t nyrt_replace_rooted_snapshot(
+    std::int32_t verified, const char *root, const char *identity,
+    const char *relative, const char *digest, void *content,
+    std::int64_t maximum_bytes, const char **sha256_out,
+    const char **error_out) noexcept {
+  if (sha256_out) *sha256_out = nullptr;
+  if (error_out) *error_out = nullptr;
+  const auto *array = checked_array(content, NYRT_ARRAY_U8);
+  if ((verified != 0 && verified != 1) ||
+      (verified ? (!identity || !*identity) : identity != nullptr) ||
+      !root || !relative || !digest || !array || !sha256_out || maximum_bytes < 0 ||
+      static_cast<std::uint64_t>(maximum_bytes) > maximum_file_bytes ||
+      array->length > static_cast<std::uint64_t>(maximum_bytes)) {
+    set_error(error_out, verified ? "file.replace_verified_rooted_snapshot: invalid arguments"
+                                  : "file.replace_rooted_snapshot: invalid arguments");
+    return 0;
+  }
+  try {
+    const auto *data = static_cast<const char *>(array->data);
+    std::vector<char> bytes;
+    if (array->length != 0)
+      bytes.assign(data, data + static_cast<std::size_t>(array->length));
+
+    // Reserve the result before publication so allocation failure cannot turn
+    // a committed replacement into an apparent failed write.
+    constexpr std::size_t digest_length = 64;
+    auto *result = static_cast<char *>(allocate_owned(digest_length + 1, "text"));
+    if (!result) {
+      set_error(error_out, verified ? "file.replace_verified_rooted_snapshot: allocation failed"
+                                    : "file.replace_rooted_snapshot: allocation failed");
+      return 0;
+    }
+    auto written = ny::detail::replace_rooted_snapshot_utf8(
+        root, relative, digest, bytes, static_cast<std::uint64_t>(maximum_bytes),
+        verified ? identity : "");
+    if (!written.ok) {
+      set_error(error_out, written.error);
+      return 0;
+    }
+    if (written.sha256.size() != digest_length) {
+      set_error(error_out, "file.replace_rooted_snapshot: published but digest unavailable");
+      return 0;
+    }
+    std::memcpy(result, written.sha256.c_str(), digest_length + 1);
+    *sha256_out = result;
+    return 1;
+  } catch (...) {
+    set_error(error_out, verified ? "file.replace_verified_rooted_snapshot: host operation failed"
+                                  : "file.replace_rooted_snapshot: host operation failed");
+    return 0;
+  }
 }
 
 std::int32_t nyrt_read_regular_bytes(const char *path,

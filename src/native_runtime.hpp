@@ -359,6 +359,13 @@ std::int32_t nyrt_read_rooted_snapshot(
     const char *root, const char *relative, std::int64_t maximum_bytes,
     void **bytes_out, std::int64_t *modified_ms_out, const char **sha256_out,
     const char **error_out) noexcept;
+// The verified flag selects the identity contract independently of text.
+// The four named slots describe the target's RootedDirectoryEntry layout.
+std::int32_t nyrt_list_rooted_directory_v1(
+    std::int32_t verified, const char *root, const char *identity,
+    const char *relative, std::int64_t maximum_entries,
+    std::uint32_t name_slot, std::uint32_t kind_slot, std::uint32_t size_slot,
+    std::uint32_t modified_slot, void **entries_out, const char **error_out) noexcept;
 // Workspace reads require the identity returned by inspection. No missing
 // or empty identity can select the ordinary snapshot operation.
 std::int32_t nyrt_inspect_rooted_directory_v1(
@@ -368,6 +375,13 @@ std::int32_t nyrt_read_verified_rooted_snapshot_v1(
     const char *root, const char *identity, const char *relative,
     std::int64_t maximum_bytes, void **bytes_out, std::int64_t *modified_ms_out,
     const char **sha256_out, const char **error_out) noexcept;
+// Plain calls use (0, null identity). Verified calls use (1, nonempty identity).
+// The returned SHA-256 describes the bytes published by the shared writer.
+std::int32_t nyrt_replace_rooted_snapshot(
+    std::int32_t verified, const char *root, const char *identity,
+    const char *relative, const char *digest, void *content,
+    std::int64_t maximum_bytes, const char **sha256_out,
+    const char **error_out) noexcept;
 std::int32_t nyrt_write_bytes_atomic(const char *path, const void *bytes,
                                      std::int32_t replace,
                                      const char **error_out) noexcept;

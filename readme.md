@@ -32,6 +32,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [Native substring calls](docs/design/NIL-0233-native-substring.md)
 - [Unsigned 64-bit array storage](docs/design/NIL-0234-unsigned-array-storage.md)
 - [Hosted workspace and terminal I/O](docs/design/NIL-0236-hosted-workspace-and-terminal.md)
+- [Native directory listing and conditional replacement](docs/design/NIL-0240-native-workspace-operations.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package
