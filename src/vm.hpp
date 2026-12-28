@@ -737,6 +737,7 @@ private:
   bool memory_profile_started_ = false;
   bool memory_profile_finished_ = false;
   bool memory_profile_allowed_ = true;
+  void clearInvocationResources() noexcept;
   void beginMemoryProfile();
   bool finishMemoryProfile(const char *status, bool completed) noexcept;
   std::uint64_t profileHeapBlockBytes(const HeapBlock &block) const;

@@ -15,6 +15,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 ## Component references
 
 - [Hosted Matrix submissions and sessions](docs/design/NIL-0206-matrix-sessions.md)
+- [Persistent Linux WebView mounts](docs/design/NIL-0227-webview-profile-mount.md)
 
 - [Engineering notes](notebook/README.md)
 - [Inspectable executable context](docs/advanced/executable-context.md)

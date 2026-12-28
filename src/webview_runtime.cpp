@@ -203,11 +203,26 @@ Result Context::window(const std::string &title, std::int64_t width, std::int64_
   return impl_->adopt(std::move(result), handle);
 }
 Result Context::mount(ui::Context &ui, std::int64_t parent) {
+  return mount_impl(ui, parent, nullptr);
+}
+Result Context::mount_profile(ui::Context &ui, std::int64_t parent, const std::string &directory) {
+  return mount_impl(ui, parent, &directory);
+}
+Result Context::mount_impl(ui::Context &ui, std::int64_t parent, const std::string *directory) {
   if (auto state = impl_->check(); !state) return state;
 #ifdef __linux__
+  if (directory && (directory->empty() || directory->front() != '/' || !valid_text(*directory)))
+    return failure("profile directory must be absolute UTF-8 without NUL");
   if (impl_->windows.size() >= NILWV_MAX_WINDOWS) return failure("window limit reached");
-  const auto attach = extension<nilwv_mount_gtk4_v1_fn>(impl_->path, "nilwebview_provider_v1_mount_gtk4");
-  if (!attach) return failure("this provider does not support GTK4 child views");
+  nilwv_mount_gtk4_v1_fn attach = nullptr;
+  nilwv_mount_profile_gtk4_v1_fn attach_profile = nullptr;
+  if (directory) {
+    attach_profile = extension<nilwv_mount_profile_gtk4_v1_fn>(impl_->path, NILWV_MOUNT_PROFILE_GTK4_V1_SYMBOL);
+    if (!attach_profile) return failure("this provider does not support GTK4 website profiles");
+  } else {
+    attach = extension<nilwv_mount_gtk4_v1_fn>(impl_->path, "nilwebview_provider_v1_mount_gtk4");
+    if (!attach) return failure("this provider does not support GTK4 child views");
+  }
   const auto handle = fresh_handle();
   if (!handle) return failure("handle space exhausted");
   // Only this window retains the hook. Its UI owner keeps a weak reference,
@@ -221,10 +236,13 @@ Result Context::mount(ui::Context &ui, std::int64_t parent) {
   void *box = nullptr;
   auto reserved = ui.reserve_webview(parent, cleanup, box);
   if (!reserved) return failure(reserved.error);
-  auto result = impl_->call([&](auto *out) { attach(impl_->context, box, out); });
+  auto result = impl_->call([&](auto *out) {
+    if (directory) attach_profile(impl_->context, box, view(*directory), out);
+    else attach(impl_->context, box, out);
+  });
   return impl_->adopt(std::move(result), handle, std::move(cleanup));
 #else
-  (void)ui; (void)parent;
+  (void)ui; (void)parent; (void)directory;
   return failure("mounted WebViews are unavailable on this platform");
 #endif
 }
