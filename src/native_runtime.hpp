@@ -147,6 +147,7 @@ std::int32_t nyrt_db2_read_text(std::int64_t operation, std::int64_t handle,
 
 std::uint32_t nyrt_abi_version() noexcept;
 std::int64_t nyrt_time_now_ms() noexcept;
+std::int64_t nyrt_time_monotonic_ms_v1() noexcept;
 void nyrt_sleep_ms(std::int64_t milliseconds) noexcept;
 // Structured scalar workers never receive parent-context handles. Callback
 // input/output words are copied bit patterns (including f64); the runtime

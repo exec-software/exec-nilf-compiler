@@ -13,6 +13,12 @@ inline std::int64_t now_ms() {
              std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
+// Only differences between readings of this clock are meaningful.
+inline std::int64_t monotonic_ms() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 inline void sleep_ms(std::int64_t milliseconds) {
   // Preserve the language's nonpositive-duration no-op. Bound each conversion
   // to the host clock's finer units so even a full-width i64 cannot overflow

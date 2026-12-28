@@ -7559,6 +7559,18 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                 ? minstr.args[1]
                 : (minstr.args.size() > 0 ? minstr.args[0] : "");
 
+        // The managed clock has exactly one signature. Leave all other
+        // std_time calls on the ordinary unsupported-interop path.
+        if (lib_name == "std_time" && func_name == "monotonic_milliseconds" &&
+            minstr.args.size() == 4 && minstr.args[2] == "0" &&
+            minstr.args[3] == "i64") {
+          auto *type = llvm::FunctionType::get(llvm::Type::getInt64Ty(ctx), {}, false);
+          auto runtime = impl_->module->getOrInsertFunction(
+              "nyrt_time_monotonic_ms_v1", type);
+          impl_->pushValue(impl_->builder->CreateCall(type, runtime.getCallee(), {}), "i64");
+          break;
+        }
+
         // System intrinsics use the same versioned runtime ABI in JIT and AOT.
         if (lib_name == "std_sys") {
           const std::string encoded_count =
@@ -10054,6 +10066,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_db2_read_text", &nyrt_db2_read_text);
   expose_runtime_symbol("nyrt_abi_version", &nyrt_abi_version);
   expose_runtime_symbol("nyrt_time_now_ms", &nyrt_time_now_ms);
+  expose_runtime_symbol("nyrt_time_monotonic_ms_v1", &nyrt_time_monotonic_ms_v1);
   expose_runtime_symbol("nyrt_sleep_ms", &nyrt_sleep_ms);
   expose_runtime_symbol("nyrt_parallel_map_v1", &nyrt_parallel_map_v1);
   expose_runtime_symbol("nyrt_parallel_fail_v1", &nyrt_parallel_fail_v1);

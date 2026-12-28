@@ -12,7 +12,14 @@ file or standard input.
 printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 ```
 
+Use `nil.std.datetime.monotonic_milliseconds()` for elapsed time in
+hosted Ny programs. The same function is available to Matrix. It
+uses the steady clock in the VM, LLVM JIT and linked native programs.
+Link with the matching hosted runtime. For Unix timestamps use `now()`.
+
 ## Component references
+
+- [NIL-0239 — Hosted monotonic time](docs/design/NIL-0239-native-monotonic-clock.md)
 
 - [Hosted Matrix submissions and sessions](docs/design/NIL-0206-matrix-sessions.md)
 
