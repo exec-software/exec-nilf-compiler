@@ -587,6 +587,10 @@ std::optional<std::vector<std::string>> enum_payload_types(const std::string &ra
   return std::vector<std::string>{type};
 }
 
+struct provenance_type_index;
+void validate_indexed_dynamic_type(const nil_module &module, const provenance_type_index *index,
+                                   const std::string &raw, bool allow_anything);
+
 // One immutable admission pass owns these indexes and completed-query caches.
 // Do not retain them across loads: embedding callers may edit a program or its
 // declarations between validations. Duplicate declarations remain separate.
@@ -617,7 +621,7 @@ struct provenance_type_index {
 
   void validate_dynamic(const std::string &type) {
     if (dynamic_types.count(type)) return;
-    validate_nil_dynamic_type(*module, type);
+    validate_indexed_dynamic_type(*module, this, type, false);
     if (dynamic_types.size() < memo_limit && type.size() <= memo_key_limit)
       dynamic_types.insert(type);
   }
@@ -681,6 +685,7 @@ bool class_sensitive_type(const std::string &raw, const nil_module &module,
   auto &cache = classes_only ? types->contains_class : types->sensitive;
   const auto cached = cache.find(raw);
   if (cached != cache.end()) return cached->second;
+  bool traversed_schema = false;
   const auto compute = [&]() {
     std::unordered_set<std::string> visited;
     std::vector<std::string> pending{compact_binding_type(raw)};
@@ -711,10 +716,12 @@ bool class_sensitive_type(const std::string &raw, const nil_module &module,
       }
       const auto canonical = canonical_dynamic_type(type);
       const auto records = types->records.find(canonical);
+      const auto enumerations = types->enumerations.find(canonical);
+      traversed_schema = traversed_schema || records != types->records.end() ||
+                         enumerations != types->enumerations.end();
       if (records != types->records.end())
         for (const auto *schema : records->second)
           for (const auto &field : schema->fields) pending.push_back(compact_binding_type(field.second));
-      const auto enumerations = types->enumerations.find(canonical);
       if (enumerations != types->enumerations.end())
         for (const auto *schema : enumerations->second)
           for (const auto &variant : schema->variants) {
@@ -728,7 +735,10 @@ bool class_sensitive_type(const std::string &raw, const nil_module &module,
   const bool result = compute();
   // Cache only this complete root query. Reusing a false subtree would change
   // cycle handling and could skip the per-query 4096-node validation bound.
-  if (cache.size() < provenance_type_index::memo_limit &&
+  // Labels, string constant IDs and local names are queried as possible
+  // types too. Do not let them crowd actual schemas out of this bounded cache.
+  if ((result || traversed_schema || raw.size() <= 4) &&
+      cache.size() < provenance_type_index::memo_limit &&
       raw.size() <= provenance_type_index::memo_key_limit)
     cache.emplace(raw, result);
   return result;
@@ -1595,7 +1605,7 @@ nil_fault_analysis analyze_fault_body(const nil_function &function,
       if (args[3] == "1") state.stack.push_back(stack_type("i64", module));
       break;
     case Opcode::BOX_ANY: {
-      validate_nil_dynamic_type(module, args[0]);
+      provenance_types->validate_dynamic(args[0]);
       if (state.stack.empty()) fail("boxing requires an operand", pc);
       const auto expected = stack_type(args[0], module);
       if (expected == "?" || state.stack.back() != expected)
@@ -1604,7 +1614,7 @@ nil_fault_analysis analyze_fault_body(const nil_function &function,
     }
     case Opcode::UNBOX_ANY:
     case Opcode::IS_ANY_TYPE: {
-      validate_nil_dynamic_type(module, args[0]);
+      provenance_types->validate_dynamic(args[0]);
       if (state.stack.empty() || state.stack.back() != "#anything")
         fail("dynamic extraction and tests require an explicitly boxed value", pc);
       pop(1); state.stack.push_back(opcode == Opcode::IS_ANY_TYPE ? stack_type("bool", module) : stack_type(args[0], module)); break;
@@ -1872,8 +1882,12 @@ bool nil_type_requires_provenance(const nil_module &module, const std::string &t
   return class_sensitive_type(type, module);
 }
 
-void validate_nil_dynamic_type(const nil_module &module, const std::string &raw,
-                               bool allow_anything) {
+namespace {
+void validate_indexed_dynamic_type(const nil_module &module, const provenance_type_index *index,
+                                   const std::string &raw, bool allow_anything) {
+  // Direct VM callers commonly validate a scalar box. Build an index
+  // only if a nominal schema is actually reached during this query.
+  std::optional<provenance_type_index> local;
   const auto fail = [&](const std::string &type) {
     throw std::runtime_error("NIL anything contract: unsupported or escaping payload type '" + type + "'");
   };
@@ -1903,14 +1917,21 @@ void validate_nil_dynamic_type(const nil_module &module, const std::string &raw,
       for (const auto &candidate : module.classes)
         if (candidate.name != type && nil_class_assignable(module, type, candidate.name))
           pending.push_back(candidate.name);
-    std::size_t matches = 0;
-    for (const auto &schema : module.structs) if (canonical_dynamic_type(schema.name) == type) {
-      ++matches;
-      for (const auto &field : schema.fields) pending.push_back(canonical_dynamic_type(field.second));
+    if (!index) {
+      local.emplace(module);
+      index = &*local;
     }
-    for (const auto &enumeration : module.enums) if (canonical_dynamic_type(enumeration.name) == type) {
-      ++matches;
-      for (const auto &variant : enumeration.variants) {
+    const auto &types = *index;
+    const auto records = types.records.find(type);
+    const auto enumerations = types.enumerations.find(type);
+    const auto record_count = records == types.records.end() ? 0 : records->second.size();
+    const auto enum_count = enumerations == types.enumerations.end() ? 0 : enumerations->second.size();
+    if (record_count + enum_count != 1) fail(type);
+    if (record_count) {
+      for (const auto &field : records->second.front()->fields)
+        pending.push_back(canonical_dynamic_type(field.second));
+    } else {
+      for (const auto &variant : enumerations->second.front()->variants) {
         const auto payload = canonical_dynamic_type(variant.associated_type);
         if (payload.empty()) continue;
         if (payload.front() == '(' && payload.back() == ')') {
@@ -1920,8 +1941,13 @@ void validate_nil_dynamic_type(const nil_module &module, const std::string &raw,
         } else pending.push_back(payload);
       }
     }
-    if (matches != 1) fail(type);
   }
+}
+} // namespace
+
+void validate_nil_dynamic_type(const nil_module &module, const std::string &raw,
+                               bool allow_anything) {
+  validate_indexed_dynamic_type(module, nullptr, raw, allow_anything);
 }
 
 nil_fault_analysis analyze_nil_fault_function(const nil_function &function,

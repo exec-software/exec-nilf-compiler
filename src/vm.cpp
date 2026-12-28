@@ -1082,6 +1082,52 @@ submission_value VM::snapshotPureValue(const Value &value, const std::string &ty
   return visit(visit, value, type, 0);
 }
 
+// These indexes refer only to immutable declarations owned by class_metadata_.
+// A null entry represents an ambiguous spelling. Preserve that distinction
+// from an absent name and never fall through to a suffix after an exact hit.
+struct VM::StorageSchemas {
+  template <typename Definition> struct Index {
+    using Map = std::unordered_map<std::string, const Definition *>;
+    std::optional<Map> names;
+    Map suffixes;
+
+    const Map &exact(const std::vector<Definition> &definitions) {
+      if (!names) {
+        Map built;
+        for (const auto &candidate : definitions) {
+          auto inserted = built.emplace(canonical_array_type(candidate.name), &candidate);
+          if (!inserted.second) inserted.first->second = nullptr;
+        }
+        names.emplace(std::move(built));
+      }
+      return *names;
+    }
+
+    const Definition *resolve(const std::vector<Definition> &definitions,
+                              const std::string &type) {
+      const auto expected = canonical_array_type(type);
+      const auto &all = exact(definitions);
+      const auto hit = all.find(expected);
+      if (hit != all.end()) return hit->second;
+      const auto prior = suffixes.find(expected);
+      if (prior != suffixes.end()) return prior->second;
+      const auto suffix = "::" + expected;
+      const Definition *match = nullptr;
+      for (const auto &[actual, candidate] : all) {
+        if (actual.size() <= suffix.size() ||
+            actual.compare(actual.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        if (match || !candidate) { match = nullptr; break; }
+        match = candidate;
+      }
+      if (suffixes.size() < 4096 && expected.size() <= 4096)
+        suffixes.emplace(expected, match);
+      return match;
+    }
+  };
+  Index<nil_struct_def> records;
+  Index<nil_enum_def> enums;
+};
+
 VM::VM() : pc_(0) {}
 
 VM::~VM() noexcept {
@@ -1228,6 +1274,7 @@ void VM::loadProgram(const std::vector<Instruction> &program,
   endLiveSession();
   program_ = program;
   class_metadata_ = program.empty() ? nullptr : program.front().module_metadata;
+  storage_schemas_ = std::make_unique<StorageSchemas>();
   provenance_type_cache_.clear();
   ordinary_io_result_schemas_.clear();
   constants_ = constants;
@@ -2034,14 +2081,12 @@ void VM::executeInstruction(const Instruction &instr) {
         expected.rfind("ref<", 0) == 0)
       return nullptr;
     if (find_nil_class(*class_metadata_, expected)) return nullptr;
-    const nil_struct_def *schema = nullptr;
-    for (const auto &candidate : class_metadata_->structs) {
-      if (canonical_array_type(candidate.name) != expected) continue;
-      if (schema)
-        throw std::runtime_error("record array requires one exact declared element schema");
-      schema = &candidate;
-    }
-    return schema;
+    const auto &records = storage_schemas_->records.exact(class_metadata_->structs);
+    const auto found = records.find(expected);
+    if (found == records.end()) return nullptr;
+    if (!found->second)
+      throw std::runtime_error("record array requires one exact declared element schema");
+    return found->second;
   };
   const auto enum_array_schema = [&](const std::string &type) -> const nil_enum_def * {
     if (!class_metadata_ || type == "$integer" || type.rfind("fn(", 0) == 0 ||
@@ -2054,18 +2099,12 @@ void VM::executeInstruction(const Instruction &instr) {
         scalar == "text" || scalar == "anything" || scalar == "any" ||
         expected.rfind("ptr<", 0) == 0 || expected.rfind("ref<", 0) == 0)
       return nullptr;
-    const nil_enum_def *schema = nullptr;
-    for (const auto &candidate : class_metadata_->enums) {
-      if (canonical_array_type(candidate.name) != expected) continue;
-      if (schema)
-        throw std::runtime_error("enum array requires one exact declared element schema");
-      schema = &candidate;
-    }
-    if (schema)
-      for (const auto &record : class_metadata_->structs)
-        if (canonical_array_type(record.name) == expected)
-          throw std::runtime_error("enum array requires one exact declared element schema");
-    return schema;
+    const auto &enums = storage_schemas_->enums.exact(class_metadata_->enums);
+    const auto found = enums.find(expected);
+    if (found == enums.end()) return nullptr;
+    if (!found->second || storage_schemas_->records.exact(class_metadata_->structs).count(expected))
+      throw std::runtime_error("enum array requires one exact declared element schema");
+    return found->second;
   };
   const auto object_array_schema = [&](const std::string &type) -> const nil_struct_def * {
     if (!class_metadata_ || contains_binding_cell_type(type)) return nullptr;
@@ -2074,17 +2113,12 @@ void VM::executeInstruction(const Instruction &instr) {
     const auto nominal = reference ? expected.substr(4, expected.size() - 5) : expected;
     if (is_array_tuple_type(nominal) ||
         (!reference && !find_nil_class(*class_metadata_, nominal))) return nullptr;
-    const nil_struct_def *schema = nullptr;
-    for (const auto &candidate : class_metadata_->structs) {
-      if (canonical_array_type(candidate.name) != nominal) continue;
-      if (schema) throw std::runtime_error("object array requires one exact declared element schema");
-      schema = &candidate;
-    }
-    if (schema)
-      for (const auto &candidate : class_metadata_->enums)
-        if (canonical_array_type(candidate.name) == nominal)
-          throw std::runtime_error("object array requires one exact declared element schema");
-    return schema;
+    const auto &records = storage_schemas_->records.exact(class_metadata_->structs);
+    const auto found = records.find(nominal);
+    if (found == records.end()) return nullptr;
+    if (!found->second || storage_schemas_->enums.exact(class_metadata_->enums).count(nominal))
+      throw std::runtime_error("object array requires one exact declared element schema");
+    return found->second;
   };
   const auto array_default_value = [&](const HeapBlock &block) -> Value {
     if (block.element_type == "anything")
@@ -2118,12 +2152,9 @@ void VM::executeInstruction(const Instruction &instr) {
     };
     if (!shape || depth >= 64 || !class_metadata_)
       reject();
-    const nil_struct_def *schema = nullptr;
-    for (const auto &candidate : class_metadata_->structs) {
-      if (canonical_array_type(candidate.name) != canonical_array_type(type)) continue;
-      if (schema) reject();
-      schema = &candidate;
-    }
+    const auto &records = storage_schemas_->records.exact(class_metadata_->structs);
+    const auto found = records.find(canonical_array_type(type));
+    const auto *schema = found == records.end() ? nullptr : found->second;
     if (!schema || schema->fields.size() != shape->size() ||
         std::find(schema->annotations.begin(), schema->annotations.end(), "@nil_tuple") == schema->annotations.end())
       reject();
@@ -2186,32 +2217,13 @@ void VM::executeInstruction(const Instruction &instr) {
       }
     }
     if (!class_metadata_) reject();
-    std::size_t matches = 0;
-    for (const auto &schema : class_metadata_->structs)
-      matches += canonical_array_type(schema.name) == type;
-    for (const auto &schema : class_metadata_->enums)
-      matches += canonical_array_type(schema.name) == type;
-    if (matches != 1) reject();
-  };
-  const auto resolve_storage_schema = [&](const auto &definitions, const std::string &type) {
-    using Definition = typename std::decay_t<decltype(definitions)>::value_type;
-    const Definition *match = nullptr;
-    const auto expected = canonical_array_type(type);
-    for (const auto &candidate : definitions) {
-      if (canonical_array_type(candidate.name) != expected) continue;
-      if (match) return static_cast<const Definition *>(nullptr);
-      match = &candidate;
-    }
-    if (match) return match;
-    const auto suffix = "::" + expected;
-    for (const auto &candidate : definitions) {
-      const auto actual = canonical_array_type(candidate.name);
-      if (actual.size() <= suffix.size() ||
-          actual.compare(actual.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
-      if (match) return static_cast<const Definition *>(nullptr);
-      match = &candidate;
-    }
-    return match;
+    const auto &records = storage_schemas_->records.exact(class_metadata_->structs);
+    const auto &enums = storage_schemas_->enums.exact(class_metadata_->enums);
+    const auto record = records.find(type);
+    const auto enumeration = enums.find(type);
+    if ((record == records.end()) == (enumeration == enums.end()) ||
+        (record != records.end() && !record->second) ||
+        (enumeration != enums.end() && !enumeration->second)) reject();
   };
   std::unordered_map<const StructData *, std::unordered_set<const nil_struct_def *>>
       validated_storage_objects;
@@ -2289,14 +2301,14 @@ void VM::executeInstruction(const Instruction &instr) {
       return;
     }
     if (!class_metadata_) reject();
-    if (const auto *enumeration = resolve_storage_schema(class_metadata_->enums, expected)) {
+    if (const auto *enumeration = storage_schemas_->enums.resolve(class_metadata_->enums, expected)) {
       const auto *item = std::get_if<EnumValue>(&value);
       if (!item) reject();
       const auto tag = canonical_variant_name(item->variant_name);
       const auto separator = tag.rfind("::");
       const auto owner = separator == std::string::npos ? std::string{} : tag.substr(0, separator);
       const auto concrete = item->type_name.empty() ? owner : item->type_name;
-      if (concrete.empty() || resolve_storage_schema(class_metadata_->enums, concrete) != enumeration) reject();
+      if (concrete.empty() || storage_schemas_->enums.resolve(class_metadata_->enums, concrete) != enumeration) reject();
       auto schema_owner = canonical_array_type(enumeration->name);
       if (owner.find('<') == std::string::npos) {
         const auto generic = schema_owner.find('<');
@@ -2335,10 +2347,10 @@ void VM::executeInstruction(const Instruction &instr) {
       nominal = nominal.substr(4, nominal.size() - 5);
     const auto *schema = is_array_tuple_type(nominal)
         ? validate_tuple_schema(validate_tuple_schema, nominal, operation, depth)
-        : resolve_storage_schema(class_metadata_->structs, nominal);
+        : storage_schemas_->records.resolve(class_metadata_->structs, nominal);
     const auto *object = std::get_if<StructValue>(&value);
     if (!schema || !object || !object->data) reject();
-    const auto *actual_schema = resolve_storage_schema(class_metadata_->structs, object->type_name);
+    const auto *actual_schema = storage_schemas_->records.resolve(class_metadata_->structs, object->type_name);
     if (find_nil_class(*class_metadata_, nominal)) {
       validateClassValue(value, expected);
       if (!actual_schema) reject();
@@ -10892,7 +10904,7 @@ void VM::executeInstruction(const Instruction &instr) {
           const auto &annotations = program_[frame.entry_pc].function_annotations;
           const auto annotation = "@intrinsic(\"" + fn_name + "\")";
           if (std::find(annotations.begin(), annotations.end(), annotation) != annotations.end() &&
-              resolve_storage_schema(class_metadata_->enums, frame.return_type))
+              storage_schemas_->enums.resolve(class_metadata_->enums, frame.return_type))
             result->type_name = canonical_array_type(frame.return_type);
         }
       }

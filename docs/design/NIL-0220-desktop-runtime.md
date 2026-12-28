@@ -41,6 +41,21 @@ reports its own unsupported operation. Linux removal requires the directory
 resolution flags and system calls needed to keep the target verified. If
 any are missing, refuse the operation before staging anything.
 
+## Large programs
+
+In a large application, a single request may visit the same record type
+thousands of times. Scanning and normalizing every declaration on each
+array access delayed even the first health response. Reuse the existing
+per-validation schema index while walking dynamic types. Keep the traversal
+limits, exact matches and duplicate checks. Only memoize complete queries.
+Avoid filling the bounded cache with arbitrary instruction operands.
+
+Build a separate lazy lookup table for each VM program and each category
+of array schema. Resolve exact spellings before legacy short names. Cache
+ambiguous and missing short names separately from exact entries. Every load
+resets the indexes and a live program exchange swaps them with the matching
+immutable declarations. Indexed lookups still validate each stored value.
+
 ## Tradeoffs
 
 The compiler and runtime must ship together for these programs. Older
@@ -57,7 +72,8 @@ library, configure the Linux desktop options in NIL-0226 and build the
 compiler, interpreter, assembler, linker and runtime test targets. Run
 `ctest --test-dir build --output-on-failure -R 'ny.global-contract|matrix.expression-joins|nil.calendar-conversion|nil.webview|^io[.]|^process[.]|^net[.]'`.
 Run `python3 -B nilstd/tests/desktop/run.py build/bin` as well.
-The tests exercise text and binary NIL, rejected array stores, class and
+Include `nil.class-contract` to test reloading unique, ambiguous and exact
+schema names in the same VM. The tests exercise text and binary NIL, rejected array stores, class and
 enum identities, calendar folds and gaps, unsupported operations, file
 identity changes and provider lifetimes. Also build with LLVM and optional
 desktop services disabled to check the minimal configuration.

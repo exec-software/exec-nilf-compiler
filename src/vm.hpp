@@ -604,6 +604,8 @@ private:
 
   std::vector<Instruction> program_;
   std::shared_ptr<const nil_module> class_metadata_;
+  struct StorageSchemas;
+  std::unique_ptr<StorageSchemas> storage_schemas_;
   std::unordered_map<std::string, bool> provenance_type_cache_;
   std::unordered_map<std::string, bool> ordinary_io_result_schemas_;
   std::unordered_map<std::string, Value> constants_;

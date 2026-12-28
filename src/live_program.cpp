@@ -511,6 +511,9 @@ VM::LiveMigration VM::replaceLiveProgram(const std::vector<Instruction> &program
   constants_.swap(staged.constants_);
   labels_.swap(staged.labels_);
   class_metadata_.swap(staged.class_metadata_);
+  storage_schemas_.swap(staged.storage_schemas_);
+  provenance_type_cache_.swap(staged.provenance_type_cache_);
+  ordinary_io_result_schemas_.swap(staged.ordinary_io_result_schemas_);
   ++checkpoint_generation_;
   ++live_generation_;
   live_run_ = 1;
