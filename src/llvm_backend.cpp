@@ -3850,63 +3850,90 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           return false;
         impl_->builder->CreateRet(error_variant);
         annotation_handled = true;
-      } else if (dispatch_name == "@intrinsic" && dispatch_provider == "process.run") {
+      } else if (dispatch_name == "@intrinsic" &&
+                 (dispatch_provider == "process.run" || dispatch_provider == "process.run_foreground")) {
         if (impl_->freestanding_entry) {
-          std::cerr << "[NativeCodegen] process.run requires a hosted runtime\n";
+          std::cerr << "[NativeCodegen] " << dispatch_provider << " requires a hosted runtime\n";
           return false;
         }
-        const std::string record_type = "nil::std::system::process::process_result";
-        const std::string result_type = "nil::std::core::Result<" + record_type + ",text>";
-        const auto *record = find_native_aggregate_definition(mod, record_type);
-        const auto layout = native_struct_layouts.find(record);
+        const bool foreground = dispatch_provider == "process.run_foreground";
+        const bool timed = !foreground && fn.params.size() == 3;
+        const std::string payload = foreground ? "i64" : "nil::std::system::process::process_result";
+        const std::string result_type = "nil::std::core::Result<" + payload + ",text>";
         const auto *schema = find_nil_enum_definition(mod, fn.return_type);
         bool ok = false, error = false;
         if (schema && ui::abi_type(schema->name) == result_type && schema->variants.size() == 2) {
           for (const auto &variant : schema->variants) {
             const auto type = ui::abi_type(variant.associated_type);
-            if (variant.name == "Ok" && type == record_type) ok = true;
+            if (variant.name == "Ok" && type == payload) ok = true;
             if (variant.name == "Error" && type == "text") error = true;
           }
         }
-        const auto field_is = [&](const char *name, const char *type) {
-          const auto field = layout->second.field_indices.find(name);
-          return field != layout->second.field_indices.end() &&
-                 ui::abi_type(layout->second.field_nil_types[field->second]) == type;
-        };
-        const bool timed = fn.params.size() == 3;
-        if (!ok || !error || !record || ui::abi_type(record->name) != record_type ||
-            record->fields.size() != 3 || layout == native_struct_layouts.end() ||
-            layout->second.hidden_fields || !field_is("exit_code", "i64") ||
-            !field_is("stdout", "text") || !field_is("stderr", "text") ||
-            ui::abi_type(fn.return_type) != result_type || !fn.generic_params.empty() ||
-            (!timed && fn.params.size() != 2) ||
+        if (!ok || !error || ui::abi_type(fn.return_type) != result_type ||
+            !fn.generic_params.empty() || (!timed && fn.params.size() != 2) ||
             ui::abi_type(nil_parameter_type(fn.params[0])) != "text" ||
             ui::abi_type(nil_parameter_type(fn.params[1])) != "array<text>" ||
             (timed && ui::abi_type(nil_parameter_type(fn.params[2])) != "i64") ||
             impl_->current_function->arg_size() != fn.params.size() ||
             !impl_->current_function->getReturnType()->isIntegerTy(64)) {
-          std::cerr << "[NativeCodegen] process.run requires (text, array<text>[, i64]) "
-                       "-> Result<process_result, text> with the standard exit_code, stdout "
-                       "and stderr fields\n";
+          std::cerr << "[NativeCodegen] " << dispatch_provider << " requires (text, array<text>"
+                    << (foreground ? "" : "[, i64]") << ") -> " << result_type << "\n";
           return false;
         }
         auto *pointer = llvm::PointerType::getUnqual(ctx);
         auto *word = llvm::Type::getInt64Ty(ctx);
         auto *exit_code = impl_->builder->CreateAlloca(word);
-        auto *out = impl_->builder->CreateAlloca(pointer);
-        auto *err = impl_->builder->CreateAlloca(pointer);
         auto *error_out = impl_->builder->CreateAlloca(pointer);
-        auto *runtime_type = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx),
-            {pointer, pointer, word, pointer, pointer, pointer, pointer}, false);
-        auto runtime = impl_->module->getOrInsertFunction("nyrt_process_run_v1", runtime_type);
-        llvm::Value *timeout = llvm::ConstantInt::get(word, 0);
-        if (timed) timeout = impl_->current_function->getArg(2);
-        auto *status = impl_->builder->CreateCall(runtime_type, runtime.getCallee(),
-            {impl_->current_function->getArg(0), impl_->current_function->getArg(1),
-             timeout, exit_code, out, err, error_out});
-        if (!emit_record_result(layout->second, fn.return_type, status, error_out,
-                                {{"exit_code", exit_code}, {"stdout", out}, {"stderr", err}}))
-          return false;
+        if (foreground) {
+          auto *runtime_type = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx),
+              {pointer, pointer, pointer, pointer}, false);
+          auto runtime = impl_->module->getOrInsertFunction("nyrt_process_run_foreground_v1", runtime_type);
+          auto *status = impl_->builder->CreateCall(runtime_type, runtime.getCallee(),
+              {impl_->current_function->getArg(0), impl_->current_function->getArg(1),
+               exit_code, error_out});
+          auto *success = llvm::BasicBlock::Create(ctx, "foreground.success", impl_->current_function);
+          auto *failure = llvm::BasicBlock::Create(ctx, "foreground.failure", impl_->current_function);
+          impl_->builder->CreateCondBr(impl_->builder->CreateIsNotNull(status), success, failure);
+          impl_->builder->SetInsertPoint(success);
+          auto *code = impl_->builder->CreateLoad(word, exit_code);
+          auto *completed = emit_single_payload_variant("Result::Ok", code, fn.return_type, "i64");
+          if (!completed) return false;
+          impl_->builder->CreateRet(completed);
+          impl_->builder->SetInsertPoint(failure);
+          auto *message = impl_->builder->CreateLoad(pointer, error_out);
+          auto *failed = emit_single_payload_variant("Result::Error", message, fn.return_type, "text");
+          if (!failed) return false;
+          impl_->builder->CreateRet(failed);
+        } else {
+          const auto *record = find_native_aggregate_definition(mod, payload);
+          const auto layout = native_struct_layouts.find(record);
+          const auto field_is = [&](const char *name, const char *type) {
+            const auto field = layout->second.field_indices.find(name);
+            return field != layout->second.field_indices.end() &&
+                   ui::abi_type(layout->second.field_nil_types[field->second]) == type;
+          };
+          if (!record || ui::abi_type(record->name) != payload || record->fields.size() != 3 ||
+              layout == native_struct_layouts.end() || layout->second.hidden_fields ||
+              !field_is("exit_code", "i64") || !field_is("stdout", "text") ||
+              !field_is("stderr", "text")) {
+            std::cerr << "[NativeCodegen] process.run requires the standard process_result "
+                         "with exit_code, stdout and stderr fields\n";
+            return false;
+          }
+          auto *out = impl_->builder->CreateAlloca(pointer);
+          auto *err = impl_->builder->CreateAlloca(pointer);
+          auto *runtime_type = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx),
+              {pointer, pointer, word, pointer, pointer, pointer, pointer}, false);
+          auto runtime = impl_->module->getOrInsertFunction("nyrt_process_run_v1", runtime_type);
+          llvm::Value *timeout = llvm::ConstantInt::get(word, 0);
+          if (timed) timeout = impl_->current_function->getArg(2);
+          auto *status = impl_->builder->CreateCall(runtime_type, runtime.getCallee(),
+              {impl_->current_function->getArg(0), impl_->current_function->getArg(1),
+               timeout, exit_code, out, err, error_out});
+          if (!emit_record_result(layout->second, fn.return_type, status, error_out,
+                                  {{"exit_code", exit_code}, {"stdout", out}, {"stderr", err}}))
+            return false;
+        }
         annotation_handled = true;
       } else if (dispatch_name == "@intrinsic" &&
                  dispatch_provider == "file.read_rooted_snapshot") {
@@ -10179,6 +10206,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_flush_stdout", &nyrt_flush_stdout);
   expose_runtime_symbol("nyrt_regex_validate", &nyrt_regex_validate);
   expose_runtime_symbol("nyrt_process_run_v1", &nyrt_process_run_v1);
+  expose_runtime_symbol("nyrt_process_run_foreground_v1", &nyrt_process_run_foreground_v1);
   expose_runtime_symbol("nyrt_nildata_v1_request", &nyrt_nildata_v1_request);
   expose_runtime_symbol("nyrt_regex_search", &nyrt_regex_search);
   expose_runtime_symbol("nyrt_regex_group_index", &nyrt_regex_group_index);

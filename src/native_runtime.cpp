@@ -667,6 +667,26 @@ void set_error(const char **error_out, std::string_view message) noexcept {
   }
 }
 
+bool process_arguments(const void *arguments, std::vector<std::string> &argv,
+                       const char *operation, const char **error) {
+  const auto count = nyrt_array_length(arguments, NYRT_ARRAY_TEXT);
+  if (count < 0) {
+    set_error(error, std::string(operation) + ": expected array<text>");
+    return false;
+  }
+  argv.reserve(static_cast<std::size_t>(count));
+  for (std::int64_t i = 0; i < count; ++i) {
+    const auto *value = reinterpret_cast<const char *>(
+        nyrt_array_get(arguments, NYRT_ARRAY_TEXT, i));
+    if (!value) {
+      set_error(error, std::string(operation) + ": every argument must be text");
+      return false;
+    }
+    argv.emplace_back(value);
+  }
+  return true;
+}
+
 template <typename Integer>
 std::int32_t try_decimal_integer(const char *text, Integer *value_out,
                                 const char **error_out,
@@ -1857,6 +1877,31 @@ const char *nyrt_read_line() noexcept {
 
 void nyrt_flush_stdout() noexcept { std::fflush(stdout); }
 
+std::int32_t nyrt_process_run_foreground_v1(
+    const char *program, const void *arguments, std::int64_t *exit_code,
+    const char **error) noexcept {
+  if (exit_code) *exit_code = 0;
+  if (error) *error = nullptr;
+  if (!program || !exit_code || !error) {
+    set_error(error, "process.run_foreground: invalid arguments");
+    return 0;
+  }
+  try {
+    std::vector<std::string> argv;
+    if (!process_arguments(arguments, argv, "process.run_foreground", error)) return 0;
+    const auto result = ny::process_capture::run_foreground(program, argv);
+    if (!result.error.empty()) {
+      set_error(error, result.error);
+      return 0;
+    }
+    *exit_code = result.exit_code;
+    return 1;
+  } catch (...) {
+    set_error(error, "process.run_foreground: host operation failed");
+    return 0;
+  }
+}
+
 std::int32_t nyrt_process_run_v1(
     const char *program, const void *arguments, std::int64_t timeout_ms,
     std::int64_t *exit_code, const char **out, const char **err,
@@ -1870,22 +1915,8 @@ std::int32_t nyrt_process_run_v1(
     return 0;
   }
   try {
-    const auto count = nyrt_array_length(arguments, NYRT_ARRAY_TEXT);
-    if (count < 0) {
-      set_error(error, "process.run: expected array<text>");
-      return 0;
-    }
     std::vector<std::string> argv;
-    argv.reserve(static_cast<std::size_t>(count));
-    for (std::int64_t i = 0; i < count; ++i) {
-      const auto *value = reinterpret_cast<const char *>(
-          nyrt_array_get(arguments, NYRT_ARRAY_TEXT, i));
-      if (!value) {
-        set_error(error, "process.run: every argument must be text");
-        return 0;
-      }
-      argv.emplace_back(value);
-    }
+    if (!process_arguments(arguments, argv, "process.run", error)) return 0;
     const auto result = ny::process_capture::run(program, argv, timeout_ms);
     if (!result.error.empty()) {
       set_error(error, result.error);

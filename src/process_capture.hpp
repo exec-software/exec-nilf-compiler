@@ -5,12 +5,16 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
 #include <limits>
 #include <string>
 #include <thread>
 #include <vector>
 
 #ifdef _WIN32
+#include "../../common/standard_streams.hpp"
 #include "../../nilbuild/process.hpp" // UTF-8 argv to a quoted UTF-16 command line
 #else
 #include <cerrno>
@@ -37,6 +41,14 @@ struct Result {
 namespace detail {
 inline Result fail(const std::string &message) {
   return {0, {}, {}, "process.run: " + message};
+}
+
+inline bool valid_arguments(const std::string &program,
+                            const std::vector<std::string> &args) {
+  return !program.empty() && program.find('\0') == std::string::npos &&
+         std::none_of(args.begin(), args.end(), [](const std::string &arg) {
+           return arg.find('\0') != std::string::npos;
+         });
 }
 
 // Read beyond the limit to let a chatty child finish. Each stream retains
@@ -68,6 +80,23 @@ struct Deadline {
 };
 
 #ifndef _WIN32
+inline std::vector<char *> raw_arguments(const std::string &program,
+                                          const std::vector<std::string> &args) {
+  std::vector<char *> argv{const_cast<char *>(program.c_str())};
+  for (const auto &arg : args) argv.push_back(const_cast<char *>(arg.c_str()));
+  argv.push_back(nullptr);
+  return argv;
+}
+
+inline char **environment() {
+#ifdef __APPLE__
+  // Darwin dynamic libraries must get the environment from the C runtime.
+  return *_NSGetEnviron();
+#else
+  return ::environ;
+#endif
+}
+
 struct Pipe {
   int reader = -1, writer = -1;
 
@@ -116,9 +145,7 @@ struct Child {
 
 inline Result capture(const std::string &program, const std::vector<std::string> &args,
                       const Deadline &deadline) {
-  std::vector<char *> argv{const_cast<char *>(program.c_str())};
-  for (const auto &arg : args) argv.push_back(const_cast<char *>(arg.c_str()));
-  argv.push_back(nullptr);
+  auto argv = raw_arguments(program, args);
 
   Pipe streams[2];
   if (!streams[0].open() || !streams[1].open())
@@ -133,19 +160,13 @@ inline Result capture(const std::string &program, const std::vector<std::string>
   }
   // A separate process group lets a timeout stop ordinary descendants as
   // well as the direct child. All original pipe ends are close-on-exec.
-#ifdef __APPLE__
-  // Darwin dynamic libraries must get the environment from the C runtime.
-  char **envp = *_NSGetEnviron();
-#else
-  char **envp = ::environ;
-#endif
   pid_t pid = -1;
   const bool started =
       posix_spawn_file_actions_adddup2(&actions, streams[0].writer, STDOUT_FILENO) == 0 &&
       posix_spawn_file_actions_adddup2(&actions, streams[1].writer, STDERR_FILENO) == 0 &&
       posix_spawnattr_setpgroup(&attributes, 0) == 0 &&
       posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP) == 0 &&
-      posix_spawnp(&pid, argv.front(), &actions, &attributes, argv.data(), envp) == 0;
+      posix_spawnp(&pid, argv.front(), &actions, &attributes, argv.data(), environment()) == 0;
   posix_spawnattr_destroy(&attributes);
   posix_spawn_file_actions_destroy(&actions);
   if (!started) return fail("could not start '" + program + "'");
@@ -203,6 +224,13 @@ inline Result capture(const std::string &program, const std::vector<std::string>
   return result;
 }
 #else
+inline std::wstring command_line(const std::string &program,
+                                 const std::vector<std::string> &args) {
+  std::vector<std::string> argv{program};
+  argv.insert(argv.end(), args.begin(), args.end());
+  return nilbuild::detail::command_line(argv);
+}
+
 struct Handle {
   HANDLE value = nullptr;
 
@@ -235,7 +263,7 @@ struct HandleList {
   LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
   ~HandleList() { if (list) DeleteProcThreadAttributeList(list); }
 
-  bool init(HANDLE (&handles)[3]) {
+  bool init(HANDLE (&handles)[3], STARTUPINFOEXW &startup) {
     SIZE_T size = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
     if (!size) return false;
@@ -243,8 +271,16 @@ struct HandleList {
     auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(bytes.data());
     if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size)) return false;
     list = attributes;
-    return UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                     handles, sizeof(handles), nullptr, nullptr) != FALSE;
+    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   handles, sizeof(handles), nullptr, nullptr))
+      return false;
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = handles[0];
+    startup.StartupInfo.hStdOutput = handles[1];
+    startup.StartupInfo.hStdError = handles[2];
+    startup.lpAttributeList = list;
+    return true;
   }
 };
 
@@ -252,9 +288,7 @@ inline Result capture(const std::string &program, const std::vector<std::string>
                       const Deadline &deadline) {
   std::wstring command;
   try {
-    std::vector<std::string> argv{program};
-    argv.insert(argv.end(), args.begin(), args.end());
-    command = nilbuild::detail::command_line(argv);
+    command = command_line(program, args);
   } catch (const std::exception &error) {
     return fail(error.what());
   }
@@ -278,14 +312,8 @@ inline Result capture(const std::string &program, const std::vector<std::string>
   }
   HANDLE inherited[] = {input.value, writers[0].value, writers[1].value};
   HandleList attributes;
-  if (!attributes.init(inherited)) return fail("could not prepare child streams");
   STARTUPINFOEXW startup{};
-  startup.StartupInfo.cb = sizeof(startup);
-  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-  startup.StartupInfo.hStdInput = input.value;
-  startup.StartupInfo.hStdOutput = writers[0].value;
-  startup.StartupInfo.hStdError = writers[1].value;
-  startup.lpAttributeList = attributes.list;
+  if (!attributes.init(inherited, startup)) return fail("could not prepare child streams");
 
   // Assign the job before the child can launch another writer. A timeout
   // then covers the process tree even when the original process has exited.
@@ -352,12 +380,100 @@ inline Result capture(const std::string &program, const std::vector<std::string>
 
 inline Result run(const std::string &program, const std::vector<std::string> &args,
                   std::int64_t timeout_ms) {
-  if (program.empty() || program.find('\0') != std::string::npos ||
-      std::any_of(args.begin(), args.end(), [](const std::string &arg) {
-        return arg.find('\0') != std::string::npos;
-      }))
+  if (!detail::valid_arguments(program, args))
     return detail::fail("invalid program or argument");
   if (timeout_ms < 0) return detail::fail("timeout must be nonnegative");
   return detail::capture(program, args, detail::Deadline{timeout_ms});
+}
+
+inline Result run_foreground(const std::string &program,
+                             const std::vector<std::string> &args) {
+  const auto fail = [](const std::string &message) {
+    return Result{0, {}, {}, "process.run_foreground: " + message};
+  };
+  if (!detail::valid_arguments(program, args))
+    return fail("invalid program or argument");
+
+  // A child inherits the host's actual streams, including redirected files.
+  // Flush both the interpreter's C++ streams and the native runtime's stdio.
+  std::cout.flush();
+  std::cerr.flush();
+  std::fflush(stdout);
+  std::fflush(stderr);
+#ifdef _WIN32
+  std::wstring command;
+  try {
+    command = detail::command_line(program, args);
+  } catch (const std::exception &error) {
+    return fail(error.what());
+  }
+
+  // Share an attached console by default, with no new process group. For
+  // redirection, pass only duplicates of the three active CRT streams. A
+  // host can use _dup2 without changing the process's Win32 standard handles.
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = sizeof(STARTUPINFOW);
+  detail::Handle streams[3];
+  HANDLE inherited[3]{};
+  detail::HandleList attributes;
+  const bool redirected = !::ny::detail::standard_stream_is_console(stdin) ||
+                          !::ny::detail::standard_stream_is_console(stdout) ||
+                          !::ny::detail::standard_stream_is_console(stderr);
+  if (redirected) {
+    FILE *files[] = {stdin, stdout, stderr};
+    for (int i = 0; i < 3; ++i) {
+      const int fd = _fileno(files[i]);
+      const auto raw = fd < 0 ? -1 : _get_osfhandle(fd);
+      if (raw == -1 || raw == -2) {
+        // No console or redirected stream in the host. Give the child an
+        // explicit EOF/sink instead of a handle to an unrelated resource.
+        SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+        streams[i].value = CreateFileW(L"NUL", i == 0 ? GENERIC_READ : GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+                                       OPEN_EXISTING, 0, nullptr);
+        if (streams[i].value == INVALID_HANDLE_VALUE)
+          return fail("cannot open child stream");
+      } else if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(raw),
+                                  GetCurrentProcess(), &streams[i].value, 0, TRUE,
+                                  DUPLICATE_SAME_ACCESS)) {
+        return fail("cannot inherit child stream");
+      }
+      inherited[i] = streams[i].value;
+    }
+    if (!attributes.init(inherited, startup)) return fail("cannot prepare child streams");
+  }
+  PROCESS_INFORMATION child{};
+  if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, redirected ? TRUE : FALSE,
+                      redirected ? EXTENDED_STARTUPINFO_PRESENT : 0, nullptr, nullptr,
+                      &startup.StartupInfo, &child)) {
+    const DWORD error = GetLastError();
+    return fail("cannot start '" + program + "': " + nilbuild::detail::last_error_message(error));
+  }
+  CloseHandle(child.hThread);
+  for (auto &stream : streams) stream.close();
+  DWORD status = 0;
+  const bool ok = WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                  GetExitCodeProcess(child.hProcess, &status);
+  CloseHandle(child.hProcess);
+  if (!ok) return fail("cannot read child exit status");
+  return {status, {}, {}, {}};
+#else
+  auto argv = detail::raw_arguments(program, args);
+  pid_t child = 0;
+  // No capture file actions or process group attributes. The child must stay
+  // in the terminal's foreground group to read stdin and receive signals.
+  const int error = posix_spawnp(&child, argv.front(), nullptr, nullptr,
+                                 argv.data(), detail::environment());
+  if (error != 0)
+    return fail("cannot start '" + program + "': " + std::strerror(error));
+  int status = 0;
+  pid_t done;
+  do {
+    done = waitpid(child, &status, 0);
+  } while (done < 0 && errno == EINTR);
+  if (done < 0 || (!WIFEXITED(status) && !WIFSIGNALED(status)))
+    return fail("cannot read child exit status");
+  return {WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status), {}, {}, {}};
+#endif
 }
 } // namespace ny::process_capture

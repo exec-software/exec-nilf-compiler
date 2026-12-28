@@ -256,6 +256,11 @@ void nyrt_write_stderr(const char *text, std::int32_t newline) noexcept;
 const char *nyrt_read_line() noexcept;
 void nyrt_flush_stdout() noexcept;
 
+// Inherit the caller's standard streams and wait for the foreground child.
+std::int32_t nyrt_process_run_foreground_v1(
+    const char *program, const void *arguments, std::int64_t *exit_code,
+    const char **error) noexcept;
+
 // Captured process I/O. The compiler wraps these fields in the language's
 // nominal process_result and Result. A nonzero child exit is still success.
 std::int32_t nyrt_process_run_v1(

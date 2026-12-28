@@ -60,8 +60,6 @@
 #ifndef _WIN32
 #include <pwd.h>
 #include <unistd.h>
-#include <sys/wait.h>
-#include <spawn.h>
 #else
 #include <io.h>
 #define ssize_t SSIZE_T
@@ -4375,92 +4373,25 @@ void VM::executeInstruction(const Instruction &instr) {
         throw std::runtime_error("process.run: args must be an array of text");
       }
 
-      auto push_error = [&](const std::string &message) {
-        EnumValue result;
-        result.variant_name = "Result::Error";
-        result.payloads.push_back(message);
-        pushStack(result);
-      };
-      if (foreground) {
-        argv.insert(argv.begin(), program);
-        if (program.empty() || std::any_of(argv.begin(), argv.end(),
-            [](const std::string &s) { return s.find('\0') != std::string::npos; })) {
-          push_error("process.run_foreground: invalid program or argument");
-          return;
-        }
-        std::cout.flush();
-        std::cerr.flush();
-        std::int64_t code = 0;
-#ifdef _WIN32
-        std::wstring command;
-        try {
-          command = nilbuild::detail::command_line(argv);
-        } catch (const std::exception &err) {
-          push_error(err.what());
-          return;
-        }
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION child{};
-        if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE,
-                            0, nullptr, nullptr, &startup, &child)) {
-          const DWORD error = GetLastError();
-          push_error("process.run_foreground: cannot start '" + program +
-                     "': " + nilbuild::detail::last_error_message(error));
-          return;
-        }
-        CloseHandle(child.hThread);
-        DWORD status = 0;
-        const bool ok = WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0 &&
-                        GetExitCodeProcess(child.hProcess, &status);
-        CloseHandle(child.hProcess);
-        if (!ok) {
-          push_error("process.run_foreground: cannot read child exit status");
-          return;
-        }
-        code = status;
-#else
-        std::vector<char *> raw;
-        for (auto &arg : argv) raw.push_back(arg.data());
-        raw.push_back(nullptr);
-        pid_t child = 0;
-        const int error = posix_spawnp(&child, raw.front(), nullptr, nullptr,
-                                       raw.data(), environ);
-        if (error != 0) {
-          push_error("process.run_foreground: cannot start '" + program +
-                     "': " + std::strerror(error));
-          return;
-        }
-        int status = 0;
-        pid_t done;
-        do {
-          done = waitpid(child, &status, 0);
-        } while (done < 0 && errno == EINTR);
-        if (done < 0 || (!WIFEXITED(status) && !WIFSIGNALED(status))) {
-          push_error("process.run_foreground: cannot read child exit status");
-          return;
-        }
-        code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-#endif
-        EnumValue result;
-        result.variant_name = "Result::Ok";
-        result.payloads.push_back(code);
-        pushStack(result);
-        return;
-      }
-      auto captured = process_capture::run(program, argv, timeout_ms);
-      if (!captured.error.empty()) {
-        push_error(captured.error);
-        return;
-      }
-      StructValue record;
-      record.type_name = "process_result";
-      record.fields()["exit_code"] = captured.exit_code;
-      record.string_fields()["stdout"] = std::move(captured.out);
-      record.string_fields()["stderr"] = std::move(captured.err);
+      auto ran = foreground ? process_capture::run_foreground(program, argv)
+                            : process_capture::run(program, argv, timeout_ms);
       EnumValue result;
-      result.variant_name = "Result::Ok";
-      result.payloads.push_back(std::move(record));
+      if (!ran.error.empty()) {
+        result.variant_name = "Result::Error";
+        result.payloads.push_back(std::move(ran.error));
+      } else {
+        result.variant_name = "Result::Ok";
+        if (foreground) {
+          result.payloads.push_back(ran.exit_code);
+        } else {
+          StructValue record;
+          record.type_name = "process_result";
+          record.fields()["exit_code"] = ran.exit_code;
+          record.string_fields()["stdout"] = std::move(ran.out);
+          record.string_fields()["stderr"] = std::move(ran.err);
+          result.payloads.push_back(std::move(record));
+        }
+      }
       pushStack(std::move(result));
       return;
     }
