@@ -31,6 +31,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [Foreground child processes](docs/design/NIL-0231-foreground-child-processes.md)
 - [Native substring calls](docs/design/NIL-0233-native-substring.md)
 - [Unsigned 64-bit array storage](docs/design/NIL-0234-unsigned-array-storage.md)
+- [Hosted workspace and terminal I/O](docs/design/NIL-0236-hosted-workspace-and-terminal.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package

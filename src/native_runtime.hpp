@@ -359,6 +359,15 @@ std::int32_t nyrt_read_rooted_snapshot(
     const char *root, const char *relative, std::int64_t maximum_bytes,
     void **bytes_out, std::int64_t *modified_ms_out, const char **sha256_out,
     const char **error_out) noexcept;
+// Workspace reads require the identity returned by inspection. No missing
+// or empty identity can select the ordinary snapshot operation.
+std::int32_t nyrt_inspect_rooted_directory_v1(
+    const char *root, const char **path_out, const char **identity_out,
+    const char **error_out) noexcept;
+std::int32_t nyrt_read_verified_rooted_snapshot_v1(
+    const char *root, const char *identity, const char *relative,
+    std::int64_t maximum_bytes, void **bytes_out, std::int64_t *modified_ms_out,
+    const char **sha256_out, const char **error_out) noexcept;
 std::int32_t nyrt_write_bytes_atomic(const char *path, const void *bytes,
                                      std::int32_t replace,
                                      const char **error_out) noexcept;

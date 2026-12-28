@@ -1063,6 +1063,7 @@ VM::VM() : pc_(0) {}
 VM::~VM() noexcept { clearInvocationResources(); }
 
 void VM::clearInvocationResources() noexcept {
+  terminal_support::release_raw(this);
   // UI teardown detaches mounted views. Keep application locks until their
   // providers have finished closing, including when a paused VM is destroyed.
   ui_.clear();
@@ -5523,14 +5524,14 @@ void VM::executeInstruction(const Instruction &instr) {
         // Pending output is published first. A caller that has written a
         // prompt expects it on screen before the terminal stops echoing.
         outputStream() << std::flush;
-        const auto taken = terminal_support::begin_raw(mode);
+        const auto taken = terminal_support::begin_raw(mode, this);
         if (!taken.ok()) { push_error(taken.error); return; }
         push_ok_number(1);
         return;
       }
       if (fn_name == "terminal.end_raw") {
         outputStream() << std::flush;
-        const auto given_back = terminal_support::end_raw();
+        const auto given_back = terminal_support::end_raw(this);
         if (!given_back.ok()) { push_error(given_back.error); return; }
         push_ok_number(1);
         return;
@@ -5542,7 +5543,7 @@ void VM::executeInstruction(const Instruction &instr) {
         // not after it: a frame published late is a frame the person sees
         // late, however quickly it was composed.
         outputStream() << std::flush;
-        auto taken = terminal_support::read_available(timeout_ms);
+        auto taken = terminal_support::read_available(timeout_ms, this);
         if (!taken.ok()) { push_error(taken.error); return; }
         // Bytes as text, which is what crosses into Matrix. An escape
         // sequence is not valid UTF-8 as a whole: read it with

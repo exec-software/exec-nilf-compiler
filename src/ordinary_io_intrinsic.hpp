@@ -72,6 +72,13 @@ inline std::optional<Contract> intrinsic(const std::string &name) {
   if (name == "dir.close_listing") return Contract{{"i64"}, "bool"};
   if (name == "console.read_line_option")
     return Contract{{}, "text", Output::option};
+  if (name == "terminal.is_input_terminal" || name == "terminal.is_output_terminal" ||
+      name == "terminal.columns" || name == "terminal.rows" || name == "terminal.end_raw")
+    return Contract{{}, "i64", Output::result};
+  if (name == "terminal.begin_raw")
+    return Contract{{"i64"}, "i64", Output::result};
+  if (name == "terminal.read_available")
+    return Contract{{"i64"}, "text", Output::result};
   // Hex only. random.bytes yields arbitrary bytes, which can include NUL, and
   // native text is a NUL-terminated ABI, so that form stays interpreter-only.
   if (name == "random.hex")

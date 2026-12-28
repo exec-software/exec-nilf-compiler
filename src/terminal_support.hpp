@@ -27,7 +27,7 @@
 // Two properties are deliberate:
 //
 //   * Raw mode is restored on exit, including an exit through a fault. The
-//     original attributes are captured once and an atexit hook puts them back,
+//     attributes are captured at each acquisition and restored at release,
 //     because a program that dies in raw mode leaves a shell with no echo and
 //     no line editing, and the person has to know to type `reset` blind.
 //
@@ -43,7 +43,9 @@
 
 #if !defined(_WIN32)
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <mutex>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <termios.h>
@@ -105,21 +107,20 @@ inline bool is_input_terminal() { return false; }
 inline bool is_output_terminal() { return false; }
 inline Answer columns() { return Answer::failed(unsupported_reason()); }
 inline Answer rows() { return Answer::failed(unsupported_reason()); }
-inline Answer begin_raw(std::int64_t) { return Answer::failed(unsupported_reason()); }
-inline Answer end_raw() { return Answer::failed(unsupported_reason()); }
-inline bool is_raw() { return false; }
-inline Answer read_available(std::int64_t) { return Answer::failed(unsupported_reason()); }
+inline Answer begin_raw(std::int64_t, const void *) { return Answer::failed(unsupported_reason()); }
+inline Answer end_raw(const void *) { return Answer::failed(unsupported_reason()); }
+inline void release_raw(const void *) noexcept {}
+inline Answer read_available(std::int64_t, const void *) { return Answer::failed(unsupported_reason()); }
 
 #else
 
-/** The attributes the terminal had before this program touched it, and
- *  whether they were ever captured. Process-wide because the terminal is:
- *  two raw-mode owners in one process would each restore the other's idea of
- *  normal. */
+/** One process terminal, shared by the VM and native invocations. Only the
+ *  owner that acquired it can read or release it. In particular, ending a
+ *  parallel worker's context must leave the calling program's input alone. */
 struct SavedState {
+  std::mutex mutex;
   termios attributes{};
-  bool bHasAttributes = false;
-  bool bIsRaw = false;
+  const void *owner = nullptr;
 };
 
 inline SavedState &saved_state() {
@@ -127,7 +128,20 @@ inline SavedState &saved_state() {
   return state;
 }
 
-inline void restore_on_exit();
+// Keep the owner until restoration succeeds so cleanup can retry.
+inline bool restore(SavedState &state) noexcept {
+  if (tcsetattr(STDIN_FILENO, TCSANOW, &state.attributes) != 0)
+    return false;
+  state.owner = nullptr;
+  return true;
+}
+
+inline void release_raw(const void *owner) noexcept {
+  auto &state = saved_state();
+  std::lock_guard<std::mutex> guard(state.mutex);
+  if (state.owner && state.owner == owner)
+    restore(state);
+}
 
 inline bool is_input_terminal() { return isatty(STDIN_FILENO) == 1; }
 
@@ -160,15 +174,13 @@ inline Answer columns() { return measure(true); }
 
 inline Answer rows() { return measure(false); }
 
-inline bool is_raw() { return saved_state().bIsRaw; }
-
 /** Take the terminal out of line mode.
  *
  *  Echo off, canonical mode off, and the read timing set so a read returns
  *  whatever is there. Output processing is left alone: a framework that moves
  *  the cursor by hand still wants \n to mean a new line, and turning ONLCR off
  *  here would stagger every line a caller writes with nil.std.io. */
-inline Answer begin_raw(std::int64_t mode) {
+inline Answer begin_raw(std::int64_t mode, const void *owner) {
   if (mode != static_cast<std::int64_t>(InterruptMode::signals_the_process) &&
       mode != static_cast<std::int64_t>(InterruptMode::arrives_as_a_key)) {
     return Answer::failed("terminal: unknown interrupt mode");
@@ -178,7 +190,8 @@ inline Answer begin_raw(std::int64_t mode) {
   }
 
   SavedState &state = saved_state();
-  if (state.bIsRaw) {
+  std::lock_guard<std::mutex> guard(state.mutex);
+  if (state.owner) {
     // Already owned. Answering twice-is-fine would let a caller's second
     // begin/end pair restore line mode under the first.
     return Answer::failed("terminal: raw mode is already active");
@@ -188,11 +201,15 @@ inline Answer begin_raw(std::int64_t mode) {
   if (tcgetattr(STDIN_FILENO, &current) != 0) {
     return Answer::failed(std::string("terminal: cannot read the terminal attributes: ") + std::strerror(errno));
   }
-  if (!state.bHasAttributes) {
-    state.attributes = current;
-    state.bHasAttributes = true;
-    restore_on_exit();
-  }
+  // Process exit can bypass invocation cleanup, for example on a native
+  // fault. Register after constructing the state so the hook runs first.
+  static const int registered = std::atexit([]() {
+    auto &active = saved_state();
+    std::lock_guard<std::mutex> lock(active.mutex);
+    if (active.owner) restore(active);
+  });
+  if (registered != 0)
+    return Answer::failed("terminal: cannot register terminal cleanup");
 
   termios raw = current;
   raw.c_lflag &= static_cast<tcflag_t>(~(ECHO | ICANON | IEXTEN));
@@ -210,48 +227,26 @@ inline Answer begin_raw(std::int64_t mode) {
   if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
     return Answer::failed(std::string("terminal: cannot enter raw mode: ") + std::strerror(errno));
   }
-  state.bIsRaw = true;
+  state.attributes = current;
+  state.owner = owner;
   return Answer{};
 }
 
 /** Give the terminal back. Safe to call when raw mode is not active, because
  *  that is what a cleanup path wants: it should not have to track whether the
  *  failure happened before or after the mode was taken. */
-inline Answer end_raw() {
+inline Answer end_raw(const void *owner) {
   SavedState &state = saved_state();
-  if (!state.bIsRaw) {
+  std::lock_guard<std::mutex> guard(state.mutex);
+  if (!state.owner) {
     return Answer{};
   }
-  if (!state.bHasAttributes) {
-    state.bIsRaw = false;
-    return Answer::failed("terminal: the original attributes were never captured");
-  }
-  if (tcsetattr(STDIN_FILENO, TCSANOW, &state.attributes) != 0) {
+  if (state.owner != owner)
+    return Answer::failed("terminal: raw mode belongs to another invocation");
+  if (!restore(state)) {
     return Answer::failed(std::string("terminal: cannot restore the terminal: ") + std::strerror(errno));
   }
-  state.bIsRaw = false;
   return Answer{};
-}
-
-/** Put the terminal back however the program leaves.
- *
- *  Registered once, the first time raw mode is taken. Without it a fault in a
- *  drawing program leaves a shell with no echo and no line editing, and the
- *  person has to know to type `reset` into a terminal that is not showing
- *  them what they type. */
-inline void restore_on_exit() {
-  static bool bRegistered = false;
-  if (bRegistered) {
-    return;
-  }
-  bRegistered = true;
-  std::atexit([]() {
-    SavedState &state = saved_state();
-    if (state.bIsRaw && state.bHasAttributes) {
-      tcsetattr(STDIN_FILENO, TCSANOW, &state.attributes);
-      state.bIsRaw = false;
-    }
-  });
 }
 
 /** Read whatever has been typed, waiting up to a limit for the first byte.
@@ -260,24 +255,37 @@ inline void restore_on_exit() {
  *  frame and most frames have nothing to report. A genuine end of input --
  *  the terminal closing -- is an error, because a drawing program must not
  *  mistake a closed terminal for a quiet one and keep painting into it. */
-inline Answer read_available(std::int64_t timeout_ms) {
+inline Answer read_available(std::int64_t timeout_ms, const void *owner) {
   if (timeout_ms < 0 || timeout_ms > MAX_TIMEOUT_MS) {
     return Answer::failed("terminal: the timeout is outside 0 to 60000 milliseconds");
   }
-  if (!saved_state().bIsRaw) {
+  {
+    auto &state = saved_state();
+    std::lock_guard<std::mutex> guard(state.mutex);
     // In line mode the host buffers input for nil.std.io's console. Reading
     // the descriptor here would take bytes out from under it.
-    return Answer::failed("terminal: raw mode is not active, so there is no unbuffered input to read");
+    if (!state.owner)
+      return Answer::failed("terminal: raw mode is not active, so there is no unbuffered input to read");
+    if (state.owner != owner)
+      return Answer::failed("terminal: raw mode belongs to another invocation");
   }
 
   pollfd watched{};
   watched.fd = STDIN_FILENO;
   watched.events = POLLIN;
 
+  // Interrupted waits still share the caller's original timeout.
+  using clock = std::chrono::steady_clock;
+  const auto deadline = clock::now() + std::chrono::milliseconds(timeout_ms);
+  int remaining_ms = static_cast<int>(timeout_ms);
   int ready = 0;
-  do {
-    ready = poll(&watched, 1, static_cast<int>(timeout_ms));
-  } while (ready < 0 && errno == EINTR);
+  for (;;) {
+    ready = poll(&watched, 1, remaining_ms);
+    if (ready >= 0 || errno != EINTR) break;
+    const auto remaining = deadline - clock::now();
+    if (remaining <= clock::duration::zero()) return Answer{};
+    remaining_ms = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count());
+  }
 
   if (ready < 0) {
     return Answer::failed(std::string("terminal: cannot wait for input: ") + std::strerror(errno));

@@ -4,6 +4,7 @@
 #include "../../common/content_digest.hpp"
 #include "../../common/windows_environment.hpp"
 #include "ordinary_io_intrinsic.hpp"
+#include "terminal_support.hpp"
 #include "process_capture.hpp"
 #include "dynamic_type.hpp"
 #include "database_runtime.hpp"
@@ -1306,6 +1307,7 @@ void nyrt_context_begin(int argc, const char *const *argv) noexcept {
 }
 
 void nyrt_context_end() noexcept {
+  ny::terminal_support::release_raw(&context);
   // Capture application retention before invocation-owned storage is torn down.
   if (!context.profile.finish())
     nyrt_fail("NIL native runtime error: memory capture failed\n");
@@ -2303,6 +2305,38 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       return std::filesystem::u8path(path);
     };
 
+    if (name.rfind("terminal.", 0) == 0) {
+      namespace terminal = ny::terminal_support;
+      if (name == "terminal.is_input_terminal" || name == "terminal.is_output_terminal") {
+        *value = name == "terminal.is_input_terminal" ? terminal::is_input_terminal()
+                                                       : terminal::is_output_terminal();
+        return 1;
+      }
+      terminal::Answer answer;
+      if (name == "terminal.columns" || name == "terminal.rows") {
+        answer = name == "terminal.columns" ? terminal::columns() : terminal::rows();
+      } else {
+        // The ABI carries signed i64 arguments as words. Negative modes and
+        // timeouts are both invalid. Let the shared host report the error.
+        const auto argument = first <= static_cast<std::uint64_t>(INT64_MAX)
+                                  ? static_cast<std::int64_t>(first) : -1;
+        nyrt_flush_stdout();
+        if (name == "terminal.begin_raw") answer = terminal::begin_raw(argument, &context);
+        else if (name == "terminal.end_raw") answer = terminal::end_raw(&context);
+        else if (name == "terminal.read_available") answer = terminal::read_available(argument, &context);
+        else return fail("unsupported operation");
+      }
+      if (!answer.ok()) { set_error(error, answer.error); return 0; }
+      if (name == "terminal.read_available") {
+        if (answer.bytes.find('\0') != std::string::npos)
+          return fail("native text cannot contain NUL");
+        return output_text(answer.bytes);
+      }
+      *value = name == "terminal.begin_raw" || name == "terminal.end_raw"
+                   ? 1 : static_cast<std::uint64_t>(answer.value);
+      return 1;
+    }
+
     if (name == "text.byte_at") {
       const auto *input = text(first);
       const auto index = static_cast<std::int64_t>(second);
@@ -2828,23 +2862,57 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
   }
 }
 
-std::int32_t nyrt_read_rooted_snapshot(
-    const char *root, const char *relative, std::int64_t maximum_bytes,
-    void **bytes_out, std::int64_t *modified_ms_out, const char **sha256_out,
+std::int32_t nyrt_inspect_rooted_directory_v1(
+    const char *root, const char **path_out, const char **identity_out,
     const char **error_out) noexcept {
+  if (path_out) *path_out = nullptr;
+  if (identity_out) *identity_out = nullptr;
+  if (error_out) *error_out = nullptr;
+  if (!root || !path_out || !identity_out) {
+    set_error(error_out, "file.inspect_rooted_directory: invalid arguments");
+    return 0;
+  }
+  try {
+    auto directory = ny::detail::inspect_rooted_directory_utf8(root);
+    if (!directory.ok) {
+      set_error(error_out, directory.error);
+      return 0;
+    }
+    const auto *path = own_string(directory.path);
+    const auto *identity = own_string(directory.identity);
+    if (!path || !identity) {
+      set_error(error_out, "file.inspect_rooted_directory: allocation failed");
+      return 0;
+    }
+    *path_out = path;
+    *identity_out = identity;
+    return 1;
+  } catch (...) {
+    set_error(error_out, "file.inspect_rooted_directory: host operation failed");
+    return 0;
+  }
+}
+
+static std::int32_t read_rooted_snapshot_impl(
+    bool verified, const char *root, const char *identity, const char *relative,
+    std::int64_t maximum_bytes, void **bytes_out, std::int64_t *modified_ms_out,
+    const char **sha256_out, const char **error_out) noexcept {
   if (bytes_out) *bytes_out = nullptr;
   if (modified_ms_out) *modified_ms_out = 0;
   if (sha256_out) *sha256_out = nullptr;
   if (error_out) *error_out = nullptr;
-  if (!root || !relative || !bytes_out || !modified_ms_out || !sha256_out ||
+  if (!root || (verified && !identity) || !relative || !bytes_out || !modified_ms_out || !sha256_out ||
       maximum_bytes < 0 ||
       static_cast<std::uint64_t>(maximum_bytes) > maximum_file_bytes) {
-    set_error(error_out, "file.read_rooted_snapshot: invalid arguments");
+    set_error(error_out, verified ? "file.read_verified_rooted_snapshot: invalid arguments"
+                                  : "file.read_rooted_snapshot: invalid arguments");
     return 0;
   }
   try {
-    auto loaded = ny::detail::read_rooted_file_snapshot_utf8(
-        root, relative, static_cast<std::uint64_t>(maximum_bytes));
+    const auto limit = static_cast<std::uint64_t>(maximum_bytes);
+    auto loaded = verified
+        ? ny::detail::read_verified_rooted_snapshot_utf8(root, identity, relative, limit)
+        : ny::detail::read_rooted_file_snapshot_utf8(root, relative, limit);
     if (!loaded.ok) {
       set_error(error_out, loaded.error);
       return 0;
@@ -2868,6 +2936,22 @@ std::int32_t nyrt_read_rooted_snapshot(
     set_error(error_out, "file.read_rooted_snapshot: host operation failed");
     return 0;
   }
+}
+
+std::int32_t nyrt_read_rooted_snapshot(
+    const char *root, const char *relative, std::int64_t maximum_bytes,
+    void **bytes_out, std::int64_t *modified_ms_out, const char **sha256_out,
+    const char **error_out) noexcept {
+  return read_rooted_snapshot_impl(false, root, nullptr, relative, maximum_bytes,
+                                   bytes_out, modified_ms_out, sha256_out, error_out);
+}
+
+std::int32_t nyrt_read_verified_rooted_snapshot_v1(
+    const char *root, const char *identity, const char *relative,
+    std::int64_t maximum_bytes, void **bytes_out, std::int64_t *modified_ms_out,
+    const char **sha256_out, const char **error_out) noexcept {
+  return read_rooted_snapshot_impl(true, root, identity, relative, maximum_bytes,
+                                   bytes_out, modified_ms_out, sha256_out, error_out);
 }
 
 std::int32_t nyrt_read_regular_bytes(const char *path,
