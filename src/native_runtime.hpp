@@ -29,6 +29,8 @@ enum nyrt_array_kind : std::uint32_t {
   // IEEE binary32 bits in four-byte storage. Array words carry zero-extended
   // binary32 bits; ordinary scalar function/box words retain widened f64 bits.
   NYRT_ARRAY_F32 = 14,
+  // Full-width words with distinct unsigned identity in nested descriptors.
+  NYRT_ARRAY_U64 = 15,
 };
 
 // Versioned games ABI, with the same conventions as the UI's.

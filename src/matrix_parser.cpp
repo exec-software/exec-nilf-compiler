@@ -105,7 +105,7 @@ static void apply_declared_element_type(const std::optional<std::string> &declar
   const std::string element =
       declared->substr(6, declared->size() - 7);
   // Only scalar elements: an aggregate element is not a cast target.
-  if (element != "i32" && element != "i64" && element != "u8" &&
+  if (element != "i32" && element != "i64" && element != "u8" && element != "u64" &&
       element != "f32" && element != "f64" && element != "bool")
     return;
   auto &literal = static_cast<ny::ast_array_literal_expr &>(*initializer);

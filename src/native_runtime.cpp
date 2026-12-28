@@ -200,6 +200,7 @@ std::uint64_t stride_for_kind(std::uint32_t kind) noexcept {
   case NYRT_ARRAY_F32:
     return sizeof(std::int32_t);
   case NYRT_ARRAY_I64:
+  case NYRT_ARRAY_U64:
   case NYRT_ARRAY_F64:
   case NYRT_ARRAY_TEXT:
   case NYRT_ARRAY_TUPLE:
@@ -628,6 +629,7 @@ void validate_nested_array_value(std::string_view type, std::uint64_t value) noe
   switch (child->kind) {
   case NYRT_ARRAY_I32: matches = expected == "i32"; break;
   case NYRT_ARRAY_I64: matches = expected == "i64"; break;
+  case NYRT_ARRAY_U64: matches = expected == "u64"; break;
   case NYRT_ARRAY_U8: matches = expected == "u8"; break;
   case NYRT_ARRAY_BOOL: matches = expected == "bool"; break;
   case NYRT_ARRAY_F64: matches = expected == "f64"; break;
@@ -723,6 +725,7 @@ std::uint64_t load_value(const nyrt_array &array,
         static_cast<const std::int64_t *>(array.data)[index]);
   case NYRT_ARRAY_F32:
     return static_cast<const std::uint32_t *>(array.data)[index];
+  case NYRT_ARRAY_U64:
   case NYRT_ARRAY_F64:
   case NYRT_ARRAY_TEXT:
   case NYRT_ARRAY_TUPLE:
@@ -767,6 +770,7 @@ void store_value(nyrt_array &array, std::uint64_t index,
     validate_array_value(array.kind, value);
     static_cast<std::uint32_t *>(array.data)[index] = static_cast<std::uint32_t>(value);
     break;
+  case NYRT_ARRAY_U64:
   case NYRT_ARRAY_F64:
   case NYRT_ARRAY_TEXT:
   case NYRT_ARRAY_TUPLE:

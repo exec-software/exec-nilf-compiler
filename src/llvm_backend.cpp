@@ -468,6 +468,8 @@ native_array_kind_for_element(const nil_module &mod, const std::string &type,
     return NYRT_ARRAY_I32;
   if (normalized == "i64")
     return NYRT_ARRAY_I64;
+  if (normalized == "u64")
+    return NYRT_ARRAY_U64;
   if (normalized == "bool")
     return NYRT_ARRAY_BOOL;
   if (normalized == "u8")

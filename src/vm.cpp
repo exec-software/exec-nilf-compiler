@@ -2203,7 +2203,8 @@ void VM::executeInstruction(const Instruction &instr) {
       if (!floating || (expected == "f32" && !binary32_is_canonical(*floating))) reject();
       return;
     }
-    if (expected == "i32" || expected == "i64" || expected == "u8" || expected == "bool") {
+    if (expected == "i32" || expected == "i64" || expected == "u8" ||
+        expected == "u64" || expected == "bool") {
       const auto *integer = std::get_if<int64_t>(&value);
       if (!integer || (expected == "i32" && (*integer < INT32_MIN || *integer > INT32_MAX)) ||
           (expected == "u8" && (*integer < 0 || *integer > 255)) ||
@@ -2370,9 +2371,11 @@ void VM::executeInstruction(const Instruction &instr) {
         throw std::runtime_error(operation + ": expected a text value");
       return value;
     }
+    // Every int64_t bit pattern is a valid u64 word. Preserve the bits and
+    // retain the distinct element type on the array handle.
     if (storage_type != "bytes" && storage_type != "u8" &&
         storage_type != "bool" && storage_type != "i32" &&
-        storage_type != "i64")
+        storage_type != "i64" && !(block.type_name == "array" && storage_type == "u64"))
       return value;
 
     const auto *integer = std::get_if<int64_t>(&value);

@@ -817,7 +817,8 @@ std::string fault_stack_type(const std::string &type, const nil_module &module,
   if (type.rfind("ptr<", 0) == 0 || type.rfind("array<", 0) == 0)
     return "#typed:" + canonical_dynamic_type(type);
   if (fault_callable_signature(type)) return "#callable:" + compact_binding_type(type);
-  if (type == "i32" || type == "i64" || type == "u8" || type == "bool") return "#word";
+  if (type == "i32" || type == "i64" || type == "u8" || type == "u64" ||
+      type == "bool") return "#word";
   if (type == "f64") return "#float";
   if (type == "f32") return "#float32";
   if (type == "text") return "#text";
@@ -1557,9 +1558,8 @@ nil_fault_analysis analyze_fault_body(const nil_function &function,
         const bool record = records != provenance_types->records.end() && records->second.size() == 1 &&
             !reference && !provenance_types->enumerations.count(leaf) && !provenance_types->classes.count(leaf);
         const bool enumeration = exact_enum_schema(module, leaf, provenance_types) != nullptr;
-        const bool supported_leaf = record || enumeration || class_or_reference || is_array_tuple_type(leaf) ||
-            leaf == "i32" || leaf == "i64" || leaf == "u8" || leaf == "bool" ||
-            leaf == "f32" || leaf == "f64" || leaf == "text" || leaf == "anything";
+        const bool supported_leaf = record || enumeration || class_or_reference ||
+            is_array_tuple_type(leaf) || is_builtin_array_element(leaf);
         const auto contract = parse_array_intrinsic(args, record || enumeration || class_or_reference || (nested && supported_leaf));
         if (state.stack.size() < contract.argument_count) fail("array intrinsic requires its declared operands", pc);
         const auto start = state.stack.size() - contract.argument_count;

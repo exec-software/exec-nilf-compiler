@@ -26,6 +26,14 @@ inline std::string canonical_array_scalar(std::string type) {
   return type;
 }
 
+// The source emitter and the typed NIL loader must admit the same leaves,
+// including when validating nested array intrinsics.
+inline bool is_builtin_array_element(const std::string &type) {
+  return type == "i32" || type == "i64" || type == "u8" || type == "u64" ||
+         type == "bool" || type == "f32" || type == "f64" ||
+         type == "text" || type == "anything";
+}
+
 // Array storage preserves nominal type identity. Normalize built-in aliases
 // recursively, but never lowercase a record name inside a tuple shape.
 inline std::string canonical_array_type(std::string type) {
@@ -49,9 +57,7 @@ inline std::string canonical_array_type(std::string type) {
       throw std::runtime_error("array element type has an empty type name");
     std::string name = type.substr(begin, position - begin);
     const auto scalar = canonical_array_scalar(name);
-    if (scalar == "i32" || scalar == "i64" || scalar == "u8" ||
-        scalar == "bool" || scalar == "f64" || scalar == "f32" ||
-        scalar == "text" || scalar == "void" || scalar == "anything")
+    if (is_builtin_array_element(scalar) || scalar == "void")
       name = scalar;
     if (position < type.size() && type[position] == '<') {
       ++position;
@@ -128,9 +134,8 @@ inline array_intrinsic_contract parse_array_intrinsic(
     throw std::runtime_error("array intrinsic requires exact typed metadata");
   const auto &name = operands[1];
   const std::string element = canonical_array_type(operands[4]);
-  if (element != "i32" && element != "i64" && element != "u8" &&
-      element != "bool" && element != "f32" && element != "f64" && element != "text" && element != "anything" &&
-      !is_array_tuple_type(element) && !validated_element)
+  if (!is_builtin_array_element(element) && !is_array_tuple_type(element) &&
+      !validated_element)
     throw std::runtime_error("array intrinsic has unsupported element type '" + element + "'");
   if ((name.find("_u8") != std::string::npos && element != "u8") ||
       (name.find("_f32") != std::string::npos && element != "f32"))
