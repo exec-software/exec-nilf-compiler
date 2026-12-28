@@ -14,7 +14,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 
 ## Component references
 
-- [Hosted Matrix submissions and sessions](docs/design/NIL-0196-matrix-sessions.md)
+- [Hosted Matrix submissions and sessions](docs/design/NIL-0203-matrix-sessions.md)
 
 - [Engineering notes](notebook/README.md)
 - [Inspectable executable context](docs/advanced/executable-context.md)
