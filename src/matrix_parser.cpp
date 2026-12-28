@@ -362,7 +362,9 @@ void parser::leave_name_scope() {
 void parser::declare_local(const token &name) {
   if (active_scopes_.empty()) return;
   auto &names = lexical_scopes_[active_scopes_.back()].names;
-  const auto symbol = nil_symbol(name.lexeme);
+  // An interactive re-binding keeps the committed spelling so the checker
+  // can diagnose duplicates using the same symbol as later references.
+  const auto symbol = parsing_submission_ ? resolve_name(name.lexeme) : nil_symbol(name.lexeme);
   const auto [previous, inserted] = names.emplace(name.key, local_name{symbol, peek().start});
   if (!inserted && previous->second.symbol != symbol)
     error(name, "local declaration '" + name.lexeme + "' conflicts with '" +
@@ -2489,7 +2491,7 @@ std::shared_ptr<ny::ast_stmt> parser::parse_binding_statement() {
       }
       const token binding = advance();
       auto child = std::make_shared<ny::ast_variable_decl>(
-          nil_symbol(binding.lexeme),
+          parsing_submission_ ? resolve_name(binding.lexeme) : nil_symbol(binding.lexeme),
           nullptr, std::nullopt, mutable_binding, false, binding.line);
       child->name_span = name_span(binding);
       child->is_const = constant_binding;
@@ -2518,7 +2520,8 @@ std::shared_ptr<ny::ast_stmt> parser::parse_binding_statement() {
     return nullptr;
   }
   const token &name_token = peek();
-  const std::string name = nil_symbol(advance().lexeme);
+  const std::string written_name = advance().lexeme;
+  const std::string name = parsing_submission_ ? resolve_name(written_name) : nil_symbol(written_name);
   reject_type_name_collision(name_token, name_token.lexeme);
   std::optional<std::string> type;
   if (match(kw::as)) type = parse_type();
@@ -2713,7 +2716,7 @@ std::shared_ptr<ny::ast_stmt> parser::parse_repeat() {
         if (check(matrix::token_kind::right_paren)) break;
         if (!peek().is_name()) { expected_name("in tuple loop bindings"); return nullptr; }
         const auto binding = advance();
-        bindings.emplace_back(nil_symbol(binding.lexeme),
+        bindings.emplace_back(parsing_submission_ ? resolve_name(binding.lexeme) : nil_symbol(binding.lexeme),
                               std::nullopt, false, binding.line, std::nullopt);
         bindings.back().name_span = name_span(binding);
       } while (match(matrix::token_kind::comma));
@@ -2735,7 +2738,7 @@ std::shared_ptr<ny::ast_stmt> parser::parse_repeat() {
     const token &var_token = peek();
     const int var_line = peek().line;
     const std::string written_var = advance().lexeme;
-    const std::string var = nil_symbol(written_var);
+    const std::string var = parsing_submission_ ? resolve_name(written_var) : nil_symbol(written_var);
 
     // Use the vector constructor even for one variable: codegen's range and
     // iterator paths both test `variables.size() == 1`, and the single-variable
