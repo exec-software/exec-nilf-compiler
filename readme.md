@@ -4,6 +4,10 @@ Compile Ny and Matrix programs into NIL bytecode and native code.
 
 The shared compiler core, virtual machine, hosted runtime and language front ends are built together. LLVM enables the native backend.
 
+The compiler source package includes the [Unicode data notice](third_party/unicode/LICENSE)
+for its generated text tables and the [QR Code generator license](third_party/qrcodegen/LICENSE)
+for builds that link the optional QR encoder.
+
 Use `nilcompiler --matrix-shell` for an interactive Matrix session.
 The compiler can also check or evaluate one bounded submission from a
 file or standard input.
@@ -26,6 +30,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [NIL-0036: A multi-payload variant binds a tuple that cannot be read](docs/design/NIL-0036-multi-payload-variant-patterns.md)
 - [NIL-0093: executable context is artifact self-description](docs/design/NIL-0093-executable-context.md)
 - [NIL-0196 — Portable assertion paths in compiled libraries](docs/design/NIL-0196-library-assertion-paths.md)
+- [NIL-0220 — Preserve typed values across desktop runtime calls](docs/design/NIL-0220-desktop-runtime.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package

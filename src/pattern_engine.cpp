@@ -53,7 +53,8 @@ struct node {
 
 class parser {
 public:
-  explicit parser(std::string_view source) : source_(source) {
+  explicit parser(std::string_view source, bool ignore_ascii_case)
+      : source_(source), ignore_ascii_case_(ignore_ascii_case) {
     if (source.size() > limits::pattern_bytes) exceeded("pattern bytes");
     if (source.find('\0') != std::string_view::npos)
       invalid("NUL is not supported by the byte-pattern text profile");
@@ -74,7 +75,20 @@ private:
     int single = -1;
   };
   std::string_view source_;
+  bool ignore_ascii_case_;
   std::size_t position_ = 0;
+
+  bytes folded(bytes accepted) const {
+    if (!ignore_ascii_case_) return accepted;
+    for (unsigned int upper = 'A'; upper <= 'Z'; ++upper) {
+      const auto lower = upper + ('a' - 'A');
+      if (accepted.test(upper) || accepted.test(lower)) {
+        accepted.set(upper);
+        accepted.set(lower);
+      }
+    }
+    return accepted;
+  }
 
   [[noreturn]] void invalid(const char *message) const {
     throw failure{status::invalid_pattern,
@@ -232,6 +246,7 @@ private:
     }
     if (!at(']')) invalid("unfinished character class");
     ++position_;
+    accepted = folded(accepted);
     if (negative) accepted.flip();
     accepted.reset(0);
     return accepted;
@@ -295,12 +310,12 @@ private:
     } else {
       result.kind = node_kind::byte_set;
       if (value == '[') result.accepted = character_class();
-      else if (value == '\\') result.accepted = escaped().accepted;
+      else if (value == '\\') result.accepted = folded(escaped().accepted);
       else if (value == '.') {
         result.accepted.set();
         result.accepted.reset(0);
         result.accepted.reset('\n');
-      } else result.accepted = singleton(value);
+      } else result.accepted = folded(singleton(value));
     }
     return add(std::move(result));
   }
@@ -430,6 +445,7 @@ private:
 
 struct cache_entry {
   std::string source;
+  bool ignore_ascii_case;
   std::shared_ptr<const program> compiled;
   std::size_t bytes;
 };
@@ -439,15 +455,16 @@ struct program_cache {
 };
 thread_local program_cache cache;
 
-std::shared_ptr<const program> get_program(std::string_view pattern) {
+std::shared_ptr<const program> get_program(std::string_view pattern, bool ignore_ascii_case = false) {
   for (std::size_t index = 0; index < cache.entries.size(); ++index) {
-    if (cache.entries[index].source != pattern) continue;
+    if (cache.entries[index].source != pattern ||
+        cache.entries[index].ignore_ascii_case != ignore_ascii_case) continue;
     auto result = cache.entries[index].compiled;
     std::rotate(cache.entries.begin(), cache.entries.begin() + index,
                 cache.entries.begin() + index + 1);
     return result;
   }
-  parser syntax(pattern);
+  parser syntax(pattern, ignore_ascii_case);
   const auto root = syntax.parse();
   auto compiled = compiler(syntax).compile(root);
   std::size_t bytes = sizeof(program) + sizeof(cache_entry) + pattern.size() +
@@ -461,7 +478,7 @@ std::shared_ptr<const program> get_program(std::string_view pattern) {
       cache.bytes -= cache.entries.back().bytes;
       cache.entries.pop_back();
     }
-    cache.entries.insert(cache.entries.begin(), {std::string(pattern), compiled, bytes});
+    cache.entries.insert(cache.entries.begin(), {std::string(pattern), ignore_ascii_case, compiled, bytes});
     cache.bytes += bytes;
   }
   return compiled;
@@ -483,8 +500,8 @@ struct frame : choice {
 
 class matcher {
 public:
-  matcher(const program &compiled, std::string_view input)
-      : compiled_(compiled), input_(input),
+  matcher(const program &compiled, std::string_view input, std::size_t &remaining_steps)
+      : compiled_(compiled), input_(input), remaining_steps_(remaining_steps),
         state_bytes_(sizeof(frame) + compiled.names.size() * 2 * sizeof(std::int64_t) +
                      compiled.loops * sizeof(std::int64_t)) {}
 
@@ -610,12 +627,13 @@ public:
 private:
   const program &compiled_;
   std::string_view input_;
+  std::size_t &remaining_steps_;
   const std::size_t state_bytes_;
   std::vector<frame> frames_;
-  std::size_t steps_ = 0;
   std::size_t states_ = 0;
   void tick() {
-    if (++steps_ > limits::execution_steps) exceeded("execution steps");
+    if (remaining_steps_ == 0) exceeded("execution steps");
+    --remaining_steps_;
   }
   void reserve_state() {
     if (states_ >= limits::backtracking_states ||
@@ -647,11 +665,51 @@ result search(std::string_view pattern, std::string_view input,
       return {status::error, {}, "pattern input contains NUL; expected NUL-free byte text"};
     if (start < 0 || static_cast<std::uint64_t>(start) > input.size() || (full && start != 0))
       return {status::invalid_offset, {}, "pattern start must be within the input; full matching requires start zero"};
-    return matcher(*compiled, input).run(static_cast<std::size_t>(start), full);
+    auto remaining_steps = limits::execution_steps;
+    return matcher(*compiled, input, remaining_steps).run(static_cast<std::size_t>(start), full);
   } catch (const failure &error) {
     return {error.code, {}, error.message};
   } catch (...) {
     return {status::error, {}, "pattern engine could not allocate execution storage"};
+  }
+}
+
+line_result search_lines(std::string_view pattern, std::string_view input,
+                         bool ignore_ascii_case, std::size_t maximum_matches,
+                         std::size_t &remaining_steps) {
+  try {
+    const auto compiled = get_program(pattern, ignore_ascii_case);
+    if (input.size() > limits::input_bytes) exceeded("input bytes");
+    if (maximum_matches == 0 || maximum_matches > 1000)
+      return {status::error, {}, false, "invalid line result limit"};
+    if (input.find('\0') != std::string_view::npos)
+      return {status::error, {}, false, "pattern input contains NUL; expected NUL-free byte text"};
+
+    line_result output;
+    std::size_t start = 0;
+    std::size_t number = 1;
+    for (;;) {
+      const auto newline = input.find('\n', start);
+      const auto end = newline == std::string_view::npos ? input.size() : newline;
+      const auto line = input.substr(start, end - start);
+      const auto found = matcher(*compiled, line, remaining_steps).run(0, false);
+      if (found.code == status::match) {
+        output.code = status::match;
+        if (output.lines.size() == maximum_matches) {
+          output.truncated = true;
+          break;
+        }
+        output.lines.push_back({number, start, line.size()});
+      }
+      if (newline == std::string_view::npos) break;
+      start = end + 1;
+      ++number;
+    }
+    return output;
+  } catch (const failure &error) {
+    return {error.code, {}, false, error.message};
+  } catch (...) {
+    return {status::error, {}, false, "pattern engine could not allocate line search storage"};
   }
 }
 

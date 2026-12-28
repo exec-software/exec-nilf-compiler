@@ -118,18 +118,37 @@ std::int32_t nyrt_display_v1(const char *operation, const char *text,
 
 // Checked WebView provider bridge. All text is copied into managed storage.
 std::int32_t nyrt_webview_v1_configure(const char *path, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_disable_graphics_acceleration(std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_window(const char *title, std::int64_t width, std::int64_t height, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_mount(std::int64_t parent, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_browser(std::int64_t handle, std::int64_t command, const char **value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_show(std::int64_t handle, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_window_control(std::int64_t handle, std::int64_t command, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_configure_modal(std::int64_t child, std::int64_t parent, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_configure_chrome(std::int64_t window, const char *uri, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_configure_spelling(std::int64_t window, const char *uri, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_configure_inspector(std::int64_t window, std::int64_t mode, const char *uri, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_poll(std::int64_t handle, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_release_event(std::int64_t handle, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_close(std::int64_t handle, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_navigate(std::int64_t handle, const char *text, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_load_html(std::int64_t handle, const char *text, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_evaluate_function(std::int64_t handle, const char *text, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_select_folder(std::int64_t handle, const char *title, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_select_file(std::int64_t handle, const char *title, const char *filters, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_save_file(std::int64_t handle, const char *title, const char *name, const char *filters, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_microphone(std::int64_t handle, std::int64_t command, const char *argument, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_event_number(std::int64_t handle, const char *text, std::int64_t *value, const char **error) noexcept;
 std::int32_t nyrt_webview_v1_event_text(std::int64_t handle, const char *text, const char **value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_window_bounds(std::int64_t handle, std::int64_t x, std::int64_t y, std::int64_t width, std::int64_t height, const char **value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_set_minimum_window_size(std::int64_t handle, std::int64_t width, std::int64_t height, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_preview(std::int64_t handle, std::int64_t command, const char *argument, const char **value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_screenshot(std::int64_t handle, std::int64_t command, const char *argument, const char **value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_named_screenshot(std::int64_t handle, std::int64_t command, const char *argument, const char **value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_clipboard(std::int64_t handle, std::int64_t command, const char *argument, std::int64_t *value, const char **error) noexcept;
+std::int32_t nyrt_webview_v1_spelling_words(std::int64_t handle, std::int64_t command, const char *argument, const char **value, const char **error) noexcept;
+
+std::int32_t nyrt_webview_v1_tray(std::int64_t handle, std::int64_t command, const char *argument, std::int64_t *value, const char **error) noexcept;
 
 // Additive database ABI. Success is 1, failure 0; outputs are context-owned.
 std::int64_t nyrt_db2_available(const char *driver) noexcept;

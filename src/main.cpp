@@ -5,6 +5,7 @@
  */
 #include "../../common/standard_streams.hpp"
 #include "../../common/native_executable_path.hpp"
+#include "../../common/native_yaml_link.hpp"
 #include "../../common/windows_utf8_manifest.hpp"
 #include "../../common/windows_private_storage.hpp"
 #include "../../common/atomic_file_replace.hpp"
@@ -1934,8 +1935,15 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     analysis->compiler_files_complete = false;
 #endif
 #if defined(NY_HAS_LLVM)
-    if (const auto runtime = find_native_runtime_archive(argv[0]))
+    if (const auto runtime = find_native_runtime_archive(argv[0])) {
       analysis->native_runtime = runtime->string();
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+      if (const auto yaml = nil::detail::find_native_yaml_library(*runtime))
+        analysis->compiler_files.insert(yaml->u8string());
+      else
+        analysis->compiler_files_complete = false;
+#endif
+    }
 #if defined(_WIN32)
     // Only report the deterministic, complete primary toolchain. An
     // undiscoverable or fallback driver is intentionally not cacheable.
@@ -2539,6 +2547,24 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         bool linked = false;
         int link_ret = 0;
         std::string cmd;
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+        const auto native_yaml =
+            nil::detail::find_native_yaml_library(*native_runtime);
+        if (!native_yaml) {
+          std::cerr << "[Native] The configured YAML link library was not found "
+                       "at its original location or beside the NIL runtime "
+                       "archive.\n";
+          return 1;
+        }
+        std::error_code yaml_output_error;
+        if (std::filesystem::equivalent(*native_yaml, exe_path,
+                                        yaml_output_error) &&
+            !yaml_output_error) {
+          std::cerr << "[Native] Refusing to replace the YAML link library with "
+                       "the linked output.\n";
+          return 1;
+        }
+#endif
 
 #ifdef _WIN32
         // Objects produced by the LLVM backend carry none of the
@@ -2589,6 +2615,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
               "/MANIFEST:EMBED", manifest_argument};
           arguments.insert(arguments.end(), windows_crt_libraries.begin(),
                            windows_crt_libraries.end());
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+          arguments.push_back(native_yaml->u8string());
+#endif
           arguments.insert(arguments.end(), link_libraries.begin(),
                            link_libraries.end());
           return arguments;
@@ -2623,6 +2652,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
                 obj_path.u8string(), native_runtime->u8string(), "ws2_32.lib",
                 "user32.lib", "gdi32.lib", "advapi32.lib",
                 "-Xlinker", "/MANIFEST:EMBED", "-Xlinker", manifest_argument};
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+            arguments.push_back(native_yaml->u8string());
+#endif
             arguments.insert(arguments.end(), link_libraries.begin(),
                              link_libraries.end());
             ny::diag_success("[LLVM] Trying clang linker...");
@@ -2665,6 +2697,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         cmd += "-o " + quote_posix_shell_argument(link_output_path_text) + " " +
                quote_posix_shell_argument(obj_path_text) + " " +
                quote_posix_shell_argument(native_runtime->string());
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+        cmd += " " + quote_posix_shell_argument(native_yaml->string());
+#endif
 #if defined(__linux__)
         cmd += " -ldl";
 #endif
