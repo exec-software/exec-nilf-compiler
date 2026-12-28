@@ -35,6 +35,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [Hosted workspace and terminal I/O](docs/design/NIL-0236-hosted-workspace-and-terminal.md)
 - [Native directory listing and conditional replacement](docs/design/NIL-0240-native-workspace-operations.md)
 - [Portable assertion and debug labels](docs/design/NIL-0242-source-labels.md)
+- [Signed integer casts to text](docs/design/NIL-0245-signed-text-casts.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package

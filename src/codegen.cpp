@@ -5420,9 +5420,14 @@ public:
         emit_unsigned_float(target, ce.line);
         break;
       }
-      if (unsigned_scalar_width(source) && scalar_text_type(target) == "text") {
-        push_instr("TO_STRING", {source}, ce.line);
-        break;
+      // Integer casts and interpolation share decimal spelling. Boolean and
+      // floating-point casts retain their distinct legacy formatting.
+      if (scalar_text_type(target) == "text") {
+        const auto integer = scalar_text_type(source);
+        if (integer == "i32" || integer == "i64" || unsigned_scalar_width(integer)) {
+          push_instr("TO_STRING", {integer}, ce.line);
+          break;
+        }
       }
       // A checked nominal/handle identity cast needs no runtime conversion.
       // In particular, interpreter pointer and array values do not retain
