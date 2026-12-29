@@ -178,6 +178,11 @@ const char *nyrt_text_substr(const char *text, std::int64_t start,
 const char *nyrt_text_i64(std::int64_t value) noexcept;
 const char *nyrt_text_u64(std::int64_t word) noexcept;
 const char *nyrt_text_f64(double value) noexcept;
+// Hosted CAST helpers. Narrow integer words only after parsing a signed
+// decimal i64. Floating casts to text retain six decimal places.
+std::int64_t nyrt_cast_integer_text(const char *value) noexcept;
+double nyrt_cast_float_text(const char *value, std::int32_t binary32) noexcept;
+const char *nyrt_cast_text_f64(double value) noexcept;
 // Internal binary32 adapters, independent of the host floating rounding mode.
 // Computation carriers are exact widened binary32 values. Array packing rounds
 // to nearest/ties-even; unpacking rejects words with nonzero high 32 bits.

@@ -155,18 +155,6 @@ std::string format_signed_integer(std::int64_t value, int base,
   return result;
 }
 
-std::optional<double> parse_finite_f64(const std::string &text) {
-  if (text.empty())
-    return std::nullopt;
-  std::istringstream input(text);
-  input.imbue(std::locale::classic());
-  input >> std::noskipws;
-  double value = 0.0;
-  if (!(input >> value) || !input.eof() || !std::isfinite(value))
-    return std::nullopt;
-  return value;
-}
-
 std::optional<bool> parse_bool_text(const std::string &text) {
   std::string normalized;
   normalized.reserve(text.size());
@@ -9470,7 +9458,7 @@ void VM::executeInstruction(const Instruction &instr) {
       } else if (std::holds_alternative<int64_t>(v)) {
         pushStack(std::to_string(std::get<int64_t>(v)));
       } else if (std::holds_alternative<double>(v)) {
-        pushStack(std::to_string(std::get<double>(v)));
+        pushStack(cast_text_f64(std::get<double>(v)));
       } else {
         throw std::runtime_error("CAST: value cannot be converted to '" +
                                  target_type + "'");

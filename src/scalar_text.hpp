@@ -6,6 +6,10 @@
 #include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <locale>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,6 +27,33 @@ inline bool supports_scalar_text(std::string_view type) {
          type == "i64" || unsigned_scalar_width(type) ||
          type == "f32" || type == "f64" ||
          type == "text" || type == "String" || type == "string";
+}
+
+// Explicit casts consume every byte. Parse as a finite double first,
+// including when the target is f32, then round at the binary32 boundary.
+inline std::optional<double> parse_finite_f64(const std::string &text) {
+  if (text.empty())
+    return std::nullopt;
+  std::istringstream input(text);
+  input.imbue(std::locale::classic());
+  input >> std::noskipws;
+  double value = 0.0;
+  if (!(input >> value) || !input.eof() || !std::isfinite(value))
+    return std::nullopt;
+  return value;
+}
+
+// CAST retains the six-place decimal spelling used by ordinary conversions.
+// Keep it separate from the shortest round-trip text used in interpolation.
+inline std::string cast_text_f64(double value) {
+  if (std::isnan(value)) return std::signbit(value) ? "-nan" : "nan";
+  if (std::isinf(value)) return std::signbit(value) ? "-inf" : "inf";
+  // Allow for the leading sign, max_exponent10 + 1 digits, point and fraction.
+  char buffer[std::numeric_limits<double>::max_exponent10 + 9];
+  const auto result = std::to_chars(buffer, buffer + sizeof(buffer), value,
+                                    std::chars_format::fixed, 6);
+  if (result.ec != std::errc{}) throw std::runtime_error("floating-point formatting failed");
+  return std::string(buffer, result.ptr);
 }
 
 // Both execution engines use the same locale-independent, shortest round-trip

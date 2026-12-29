@@ -1391,6 +1391,37 @@ const char *nyrt_text_f64(double value) noexcept {
   nyrt_fail("NIL native runtime error: floating-point formatting failed\n");
 }
 
+std::int64_t nyrt_cast_integer_text(const char *value) noexcept {
+  if (value) {
+    const auto parsed = ny::detail::parse_signed_integer(value, 10, false);
+    if (parsed.ok) return parsed.value;
+  }
+  nyrt_fail("NIL native runtime error: CAST: text is not a complete decimal i64 value\n");
+}
+
+double nyrt_cast_float_text(const char *value, std::int32_t binary32) noexcept {
+  if (binary32 != 0 && binary32 != 1)
+    nyrt_fail("NIL native runtime error: CAST: invalid floating-point target\n");
+  try {
+    if (value) {
+      const auto parsed = ny::parse_finite_f64(value);
+      if (parsed) return binary32 ? ny::binary32_round(*parsed) : *parsed;
+    }
+  } catch (...) {
+    nyrt_fail("NIL native runtime error: CAST: floating-point parsing failed\n");
+  }
+  nyrt_fail(binary32
+      ? "NIL native runtime error: CAST: text is not a complete finite f32 value\n"
+      : "NIL native runtime error: CAST: text is not a complete finite f64 value\n");
+}
+
+const char *nyrt_cast_text_f64(double value) noexcept {
+  try {
+    if (const auto *result = own_string(ny::cast_text_f64(value))) return result;
+  } catch (...) {}
+  nyrt_fail("NIL native runtime error: floating-point formatting failed\n");
+}
+
 double nyrt_f32_v1_from_f64(double value) noexcept {
   return ny::binary32_round(value);
 }

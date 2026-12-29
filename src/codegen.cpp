@@ -5424,8 +5424,10 @@ public:
       // floating-point casts retain their distinct legacy formatting.
       if (scalar_text_type(target) == "text") {
         const auto integer = scalar_text_type(source);
-        if (integer == "i32" || integer == "i64" || unsigned_scalar_width(integer)) {
-          push_instr("TO_STRING", {integer}, ce.line);
+        if (integer == "bool" || integer == "i32" || integer == "i64" ||
+            unsigned_scalar_width(integer)) {
+          // Explicit bool casts spell 0/1, while interpolation spells false/true.
+          push_instr("TO_STRING", {integer == "bool" ? "i64" : integer}, ce.line);
           break;
         }
       }

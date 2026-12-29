@@ -6936,6 +6936,45 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             find_nil_enum_definition(mod, target_type);
         const auto *source_enum = find_nil_enum_definition(mod, source_type);
 
+        // Text is a hosted value, never an integer address. Parse just the
+        // declared scalar targets and reuse the numeric narrowing rules below.
+        const auto scalar_target = scalar_text_type(target_type);
+        const bool parse_integer = scalar_target == "i32" || scalar_target == "i64" ||
+                                   unsigned_scalar_width(scalar_target);
+        if (!impl_->freestanding_entry && !target_enum && !source_enum &&
+            !target_is_aggregate && src_ty->isPointerTy() &&
+            scalar_text_type(source_type) == "text" &&
+            native_handle_kind_for_nil_type(mod, source_type) == native_handle_kind::text &&
+            (parse_integer || scalar_target == "f32" || scalar_target == "f64")) {
+          auto *ptr = llvm::PointerType::getUnqual(ctx);
+          if (!parse_integer) {
+            auto *flag = llvm::Type::getInt32Ty(ctx);
+            auto runtime = impl_->module->getOrInsertFunction("nyrt_cast_float_text",
+                llvm::FunctionType::get(llvm::Type::getDoubleTy(ctx), {ptr, flag}, false));
+            auto *binary32 = llvm::ConstantInt::get(flag, scalar_target == "f32");
+            impl_->pushValue(impl_->builder->CreateCall(runtime, {val, binary32}),
+                             scalar_target);
+            break;
+          }
+          auto runtime = impl_->module->getOrInsertFunction("nyrt_cast_integer_text",
+              llvm::FunctionType::get(llvm::Type::getInt64Ty(ctx), {ptr}, false));
+          val = impl_->builder->CreateCall(runtime, {val});
+          src_ty = val->getType();
+        }
+
+        if (!impl_->freestanding_entry && scalar_target == "text" &&
+            target_handle_kind == native_handle_kind::text && !target_is_aggregate &&
+            !target_enum && !source_enum && src_ty->isDoubleTy() &&
+            (source_type == "f32" || source_type == "f64") &&
+            native_value_is_numeric_scalar(val)) {
+          emit_profile_site(minstr.source_file, minstr.debug_line);
+          auto runtime = impl_->module->getOrInsertFunction("nyrt_cast_text_f64",
+              llvm::FunctionType::get(llvm::PointerType::getUnqual(ctx),
+                                      {llvm::Type::getDoubleTy(ctx)}, false));
+          impl_->pushValue(impl_->builder->CreateCall(runtime, {val}), "text");
+          break;
+        }
+
         if (normalized_target == "bool" && src_ty->isPointerTy() &&
             native_handle_kind_for_nil_type(mod, source_type) == native_handle_kind::text) {
           auto runtime = impl_->module->getOrInsertFunction("nyrt_bool_text",
@@ -10307,6 +10346,9 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_text_i64", &nyrt_text_i64);
   expose_runtime_symbol("nyrt_text_u64", &nyrt_text_u64);
   expose_runtime_symbol("nyrt_text_f64", &nyrt_text_f64);
+  expose_runtime_symbol("nyrt_cast_integer_text", &nyrt_cast_integer_text);
+  expose_runtime_symbol("nyrt_cast_float_text", &nyrt_cast_float_text);
+  expose_runtime_symbol("nyrt_cast_text_f64", &nyrt_cast_text_f64);
   expose_runtime_symbol("nyrt_text_bool", &nyrt_text_bool);
   expose_runtime_symbol("nyrt_bool_i64", &nyrt_bool_i64);
   expose_runtime_symbol("nyrt_bool_f64", &nyrt_bool_f64);
