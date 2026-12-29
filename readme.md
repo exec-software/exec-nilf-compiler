@@ -8,6 +8,11 @@ The compiler source package includes the [Unicode data notice](third_party/unico
 for its generated text tables and the [QR Code generator license](third_party/qrcodegen/LICENSE)
 for builds that link the optional QR encoder.
 
+Use an explicit `main` to organize an application. To try one idea, save
+`println(40 + 2)` in `answer.ny` or `say 40 plus 2` in `answer.matrix`.
+Compile the file normally. Top-level statements in one executable input
+form a [scratchpad](docs/design/NIL-0240-scratchpad-entries.md).
+
 Use `nilcompiler --matrix-shell` for an interactive Matrix session.
 The compiler can also check or evaluate one bounded submission from a
 file or standard input.
@@ -22,6 +27,8 @@ uses the steady clock in the VM, LLVM JIT and linked native programs.
 Link with the matching hosted runtime. For Unix timestamps use `now()`.
 
 ## Component references
+
+- [NIL-0240 — Scratchpad entries](docs/design/NIL-0240-scratchpad-entries.md)
 
 - [NIL-0239 — Hosted monotonic time](docs/design/NIL-0239-native-monotonic-clock.md)
 
