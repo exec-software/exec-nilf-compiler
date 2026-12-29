@@ -3771,6 +3771,40 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                  ctx, llvm::APInt(32, static_cast<std::uint64_t>(console_writeln ? 1 : 0), false))});
         impl_->builder->CreateRetVoid();
         annotation_handled = true;
+      } else if (dispatch_name == "@intrinsic" &&
+                 (dispatch_provider == "convert.i32_to_char" ||
+                  dispatch_provider == "convert.char_to_i32")) {
+        const bool encode = dispatch_provider == "convert.i32_to_char";
+        auto *wrapper = impl_->current_function;
+        auto *ptr = llvm::PointerType::getUnqual(ctx);
+        auto *word = llvm::Type::getInt64Ty(ctx);
+        auto *scalar = llvm::Type::getInt32Ty(ctx);
+        if (impl_->freestanding_entry || !fn.generic_params.empty() ||
+            fn.params.size() != 1 || wrapper->arg_size() != 1 ||
+            ui::abi_type(nil_parameter_type(fn.params.front())) != (encode ? "i32" : "text") ||
+            ui::abi_type(fn.return_type) != (encode ? "text" : "i32") ||
+            (encode ? wrapper->getArg(0)->getType() != word || wrapper->getReturnType() != ptr
+                    : wrapper->getArg(0)->getType() != ptr || wrapper->getReturnType() != word)) {
+          std::cerr << "[NativeCodegen] " << dispatch_provider
+                    << " requires the exact hosted "
+                    << (encode ? "(i32) -> text" : "(text) -> i32") << " ABI\n";
+          return false;
+        }
+        // NIL carries i32 arguments and results in a word. Only the runtime
+        // call itself uses a C int32_t. A decoded scalar is nonnegative.
+        auto *argument = wrapper->getArg(0);
+        if (encode) {
+          auto runtime = impl_->module->getOrInsertFunction("nyrt_convert_i32_to_char",
+              llvm::FunctionType::get(ptr, {scalar}, false));
+          auto *code = impl_->builder->CreateTrunc(argument, scalar);
+          impl_->builder->CreateRet(impl_->builder->CreateCall(runtime, {code}));
+        } else {
+          auto runtime = impl_->module->getOrInsertFunction("nyrt_convert_char_to_i32",
+              llvm::FunctionType::get(scalar, {ptr}, false));
+          auto *code = impl_->builder->CreateCall(runtime, {argument});
+          impl_->builder->CreateRet(impl_->builder->CreateZExt(code, word));
+        }
+        annotation_handled = true;
       } else if (ann.find("@intrinsic(\"convert.i32_to_text\")") !=
                      std::string::npos ||
                  ann.find("@intrinsic(convert.i32_to_text)") !=
@@ -10406,6 +10440,8 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_io_v1", &nyrt_io_v1);
   expose_runtime_symbol("nyrt_try_i32", &nyrt_try_i32);
   expose_runtime_symbol("nyrt_try_i64", &nyrt_try_i64);
+  expose_runtime_symbol("nyrt_convert_i32_to_char", &nyrt_convert_i32_to_char);
+  expose_runtime_symbol("nyrt_convert_char_to_i32", &nyrt_convert_char_to_i32);
   expose_runtime_symbol("nyrt_i32_to_text", &nyrt_i32_to_text);
   expose_runtime_symbol("nyrt_i64_to_text", &nyrt_i64_to_text);
   // The same reasoning covers the libc entry points generated code calls

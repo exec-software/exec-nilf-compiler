@@ -38,6 +38,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [Portable assertion and debug labels](docs/design/NIL-0242-source-labels.md)
 - [Signed integer casts to text](docs/design/NIL-0245-signed-text-casts.md)
 - [Hosted scalar text conversions](docs/design/NIL-0248-hosted-text-casts.md)
+- [Single Unicode scalar conversions](docs/design/NIL-0253-hosted-unicode-scalars.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package

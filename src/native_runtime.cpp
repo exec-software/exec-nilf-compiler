@@ -13,6 +13,7 @@
 #include "webview_runtime.hpp"
 #include "display_runtime.hpp"
 #include "integer_conversion.hpp"
+#include "unicode_scalar.hpp"
 #include "memory_profile.hpp"
 #include "pattern_engine.hpp"
 #include "nildata.hpp"
@@ -3198,6 +3199,29 @@ const char *nyrt_i32_to_text(std::int32_t value) noexcept {
 
 const char *nyrt_i64_to_text(std::int64_t value) noexcept {
   return integer_to_text(value);
+}
+
+const char *nyrt_convert_i32_to_char(std::int32_t value) noexcept {
+  if (value == 0)
+    nyrt_fail("NIL native runtime error: convert.i32_to_char: native text cannot contain NUL\n");
+  try {
+    const auto encoded = ny::detail::encode_utf8_scalar(value);
+    if (!encoded)
+      nyrt_fail("NIL native runtime error: convert.i32_to_char: value is not a Unicode scalar\n");
+    if (const auto *result = own_string(*encoded)) return result;
+  } catch (...) {}
+  nyrt_fail("NIL native runtime error: convert.i32_to_char: allocation failed\n");
+}
+
+std::int32_t nyrt_convert_char_to_i32(const char *value) noexcept {
+  if (value) {
+    // A fifth byte already proves that the input cannot be a single scalar.
+    std::size_t length = 0;
+    while (length < 5 && value[length]) ++length;
+    const auto scalar = ny::detail::decode_single_utf8_scalar({value, length});
+    if (scalar) return *scalar;
+  }
+  nyrt_fail("NIL native runtime error: convert.char_to_i32: expected exactly one valid Unicode scalar\n");
 }
 
 } // extern "C"

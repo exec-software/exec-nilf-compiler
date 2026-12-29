@@ -410,6 +410,9 @@ std::int32_t nyrt_try_i64(const char *text, std::int64_t *value_out,
                           const char **error_out) noexcept;
 const char *nyrt_i32_to_text(std::int32_t value) noexcept;
 const char *nyrt_i64_to_text(std::int64_t value) noexcept;
+// Exactly one Unicode scalar encoded as UTF-8. Native text cannot carry NUL.
+const char *nyrt_convert_i32_to_char(std::int32_t value) noexcept;
+std::int32_t nyrt_convert_char_to_i32(const char *value) noexcept;
 
 } // extern "C"
 
