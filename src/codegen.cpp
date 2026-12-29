@@ -1576,14 +1576,31 @@ public:
     }
   }
 
+  static bool binary_arithmetic(const std::string &op) {
+    return op == "ADD" || op == "SUB" || op == "MUL" || op == "DIV" ||
+           op == "MOD" || op == "BIT_AND" || op == "BIT_OR" ||
+           op == "BIT_XOR" || op == "SHL" || op == "SHR";
+  }
+
   void emit_scalar_boundary(const std::optional<std::string> &type, int line) {
     if (!type)
       return;
     auto resolved = substitute_nil_type_name(*type, substitutions);
     if (resolved == "int")
       resolved = "i32";
-    if (resolved == "i32" || resolved == "i64" || unsigned_scalar_width(resolved) ||
-        resolved == "bool" || resolved == "f64" || resolved == "f32")
+    const bool integer = resolved == "i32" || resolved == "i64" || unsigned_scalar_width(resolved);
+    if (integer && !out_fn.body.empty()) {
+      // Typed arithmetic and CAST already produce the exact integer width
+      // on both backends. Keep distinct source stops and never infer the
+      // runtime representation from a declaration, load or call signature.
+      const auto &producer = out_fn.body.back();
+      if (producer.debug_line == line && producer.args.size() == 1 &&
+          producer.args.front() == resolved &&
+          (producer.opname == "CAST" || producer.opname == "NEG" ||
+           binary_arithmetic(producer.opname)))
+        return;
+    }
+    if (integer || resolved == "bool" || resolved == "f64" || resolved == "f32")
       push_instr("CAST", {resolved}, line);
   }
 
@@ -4047,10 +4064,7 @@ public:
         return;
       }
       }
-      if (opname == "ADD" || opname == "SUB" || opname == "MUL" ||
-          opname == "DIV" || opname == "MOD" || opname == "BIT_AND" ||
-          opname == "BIT_OR" || opname == "BIT_XOR" || opname == "SHL" ||
-          opname == "SHR") {
+      if (binary_arithmetic(opname)) {
         // Array concatenation is a separate historical interpreter operation.
         if (opname == "ADD" && e.inferred_type &&
             (e.inferred_type->rfind("array<", 0) == 0 ||

@@ -1,6 +1,6 @@
 # NIL Compiler
 
-Compile Ny and Matrix programs into NIL bytecode and native code.
+Compile Ny, Matrix and Hivemind programs into NIL bytecode and native code.
 
 The shared compiler core, virtual machine, hosted runtime and language front ends are built together. LLVM enables the native backend.
 
@@ -27,6 +27,8 @@ uses the steady clock in the VM, LLVM JIT and linked native programs.
 Link with the matching hosted runtime. For Unix timestamps use `now()`.
 
 ## Component references
+
+- [NIL-0245 — Elide redundant integer conversions](docs/design/NIL-0245-integer-boundaries.md)
 
 - [NIL-0240 — Scratchpad entries](docs/design/NIL-0240-scratchpad-entries.md)
 
