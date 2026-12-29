@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <utility>
 #ifdef _WIN32
@@ -49,6 +50,32 @@ struct Library {
 struct Registry { std::mutex mutex; std::map<std::string, Library> libraries; };
 Registry &registry() { static auto *value = new Registry; return *value; }
 #ifdef __linux__
+// Check the shape of an offered destination, leaving URL parsing and the
+// user-activation decision to the browser. Never rewrite provider-owned text.
+bool browser_link(std::string_view uri) {
+  const auto starts = [&](std::string_view prefix) {
+    return uri.size() >= prefix.size() &&
+        std::equal(prefix.begin(), prefix.end(), uri.begin(), [](char expected, char c) {
+          if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+          return c == expected;
+        });
+  };
+  if (starts("https://")) uri.remove_prefix(8);
+  else if (starts("http://")) uri.remove_prefix(7);
+  else return false;
+  if (std::any_of(uri.begin(), uri.end(), [](unsigned char c) {
+        return c <= 0x20 || c == 0x7f || c == '\\';
+      })) return false;
+  auto authority = uri.substr(0, uri.find_first_of("/?#"));
+  const auto at = authority.rfind('@');
+  if (at != std::string_view::npos) authority.remove_prefix(at + 1);
+  if (authority.empty() || authority.front() == ':') return false;
+  if (authority.front() != '[') return true;
+  const auto close = authority.find(']');
+  return close != std::string_view::npos && close > 1 &&
+         (close + 1 == authority.size() || authority[close + 1] == ':');
+}
+
 // Look up optional extensions only on the particular pinned library selected
 // by this context. The base v1 table is identical for older providers.
 template <typename Function>
@@ -293,7 +320,7 @@ Result Context::browser(std::int64_t window, std::int64_t command) {
   if (auto state = impl_->check(); !state) return state;
   const auto native = impl_->native_window(window);
   if (!native) return failure("invalid or closed window handle");
-  if (command < NILWV_BROWSER_ENABLE || command > NILWV_BROWSER_URI)
+  if (command < NILWV_BROWSER_ENABLE || command > NILWV_BROWSER_POLL_LINK)
     return failure("unknown browser command");
 #ifdef __linux__
   const auto invoke = extension<nilwv_browser_v1_fn>(impl_->path, NILWV_BROWSER_V1_SYMBOL);
@@ -302,6 +329,10 @@ Result Context::browser(std::int64_t window, std::int64_t command) {
   if (!result) return result;
   const auto number = result.number;
   switch (command) {
+  case NILWV_BROWSER_POLL_LINK:
+    if (number != 0 || (!result.text.empty() && !browser_link(result.text)))
+      return impl_->protocol();
+    break;
   case NILWV_BROWSER_URI:
     // A newly enabled view may not have a current URI yet.
     if (number != 0) return impl_->protocol();
@@ -317,7 +348,7 @@ Result Context::browser(std::int64_t window, std::int64_t command) {
     if ((number != 0 && number != 1) || !result.text.empty()) return impl_->protocol();
     result.text = number ? "1" : "0";
     break;
-  default: // ENABLE, BACK, FORWARD, RELOAD, STOP
+  default: // ENABLE, BACK, FORWARD, RELOAD, STOP, ENABLE_LINKS
     if (number != 1 || !result.text.empty()) return impl_->protocol();
     result.text = "1";
     break;
