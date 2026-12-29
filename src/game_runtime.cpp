@@ -147,6 +147,7 @@ struct Context::State {
   std::unique_ptr<Platform> platform;
   Renderer renderer;
   Voices voices;
+  bool sound_attempted = false;
   std::int64_t window = 0, next_handle = 1;
   std::map<std::int64_t, Asset> assets;
   std::map<std::int64_t, std::int64_t> sounding; // voice handle to the mixer's serial
@@ -426,7 +427,6 @@ Result Context::open(const std::string &title, std::int64_t width, std::int64_t 
   state.window = state.next_handle++;
   state.width = double(width); state.height = double(height);
   state.camera_x = state.width / 2; state.camera_y = state.height / 2;
-  if (!state.platform->start_sound(&Voices::mix, &state.voices)) { /* The game plays on in silence. */ }
   return success(state.window);
 }
 
@@ -831,6 +831,12 @@ Result Context::play(std::int64_t sound, double volume, std::int64_t loop) {
   if (found == state.assets.end() || !found->second.sound) return state_->note(failure("that is not a loaded sound"));
   if (!(volume >= 0 && volume <= 1)) return state_->note(failure("volume goes from 0 to 1"));
   const auto serial = state.voices.play(found->second.sound, float(volume), loop != 0);
+  // Queue the first voice before the mixer can ask for samples. If the device
+  // is unavailable, keep playing silently without retrying on each effect.
+  if (serial && !state.sound_attempted) {
+    state.sound_attempted = true;
+    state.platform->start_sound(&Voices::mix, &state.voices);
+  }
   for (auto at = state.sounding.begin(); at != state.sounding.end();)
     at = state.voices.playing(at->second) ? std::next(at) : state.sounding.erase(at);
   const auto handle = state.next_handle++;

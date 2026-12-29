@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <clocale>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -61,11 +62,8 @@ enum { KeyPress = 2, KeyRelease = 3, ButtonPress = 4, ButtonRelease = 5, MotionN
 constexpr Atom resource_manager = 23; // XA_RESOURCE_MANAGER
 constexpr std::size_t text_limit = 16384;
 
-using SoundMessage = void (*)(const char *, int, const char *, int, const char *, ...);
-void ignore_message(const char *, int, const char *, int, const char *, ...) {}
-
 struct Libraries {
-  void *x11 = nullptr, *egl = nullptr, *gl = nullptr, *alsa = nullptr;
+  void *x11 = nullptr, *egl = nullptr, *gl = nullptr;
 #define NIL_X11_FUNCTIONS(X) \
   X(Display *, XOpenDisplay, (const char *)) X(int, XCloseDisplay, (Display *)) X(XID, XDefaultRootWindow, (Display *)) \
   X(int, XDefaultScreen, (Display *)) X(int, XDisplayWidth, (Display *, int)) X(int, XDisplayHeight, (Display *, int)) \
@@ -99,36 +97,63 @@ struct Libraries {
   X(unsigned, eglMakeCurrent, (void *, void *, void *, void *)) X(unsigned, eglSwapBuffers, (void *, void *)) \
   X(unsigned, eglSwapInterval, (void *, int)) X(unsigned, eglDestroyContext, (void *, void *)) \
   X(unsigned, eglDestroySurface, (void *, void *)) X(void *, eglGetProcAddress, (const char *))
-#define NIL_ALSA_FUNCTIONS(X) \
-  X(int, snd_pcm_open, (void **, const char *, int, int)) \
-  X(int, snd_pcm_set_params, (void *, int, int, unsigned, unsigned, int, unsigned)) \
-  X(long, snd_pcm_writei, (void *, const void *, unsigned long)) X(int, snd_pcm_recover, (void *, int, int)) \
-  X(int, snd_pcm_drop, (void *)) X(int, snd_pcm_close, (void *)) \
-  X(int, snd_lib_error_set_handler, (SoundMessage))
 #define NIL_DECLARE(type, name, parameters) type(*name) parameters = nullptr;
   NIL_X11_FUNCTIONS(NIL_DECLARE)
   NIL_EGL_FUNCTIONS(NIL_DECLARE)
-  NIL_ALSA_FUNCTIONS(NIL_DECLARE)
 #undef NIL_DECLARE
-  bool ready = false, sound = false;
+  bool ready = false;
 
   Libraries() {
     x11 = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
     egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     gl = dlopen("libGL.so.1", RTLD_NOW | RTLD_LOCAL);
-    alsa = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
-    ready = x11 && egl; sound = alsa != nullptr;
+    ready = x11 && egl;
 #define NIL_LOAD(type, name, parameters) if (ready && !(name = reinterpret_cast<decltype(name)>(dlsym(library, #name)))) ready = false;
     { void *library = x11; NIL_X11_FUNCTIONS(NIL_LOAD) }
     { void *library = egl; NIL_EGL_FUNCTIONS(NIL_LOAD) }
 #undef NIL_LOAD
-#define NIL_LOAD(type, name, parameters) if (sound && !(name = reinterpret_cast<decltype(name)>(dlsym(alsa, #name)))) sound = false;
-    NIL_ALSA_FUNCTIONS(NIL_LOAD)
-#undef NIL_LOAD
-    if (sound) snd_lib_error_set_handler(&ignore_message);
   }
 };
 Libraries &libraries() { static Libraries all; return all; }
+
+// A graphics availability check or a drawing-only canvas needs no ALSA.
+using SoundMessage = void (*)(const char *, int, const char *, int, const char *, std::va_list);
+void ignore_message(const char *, int, const char *, int, const char *, std::va_list) {}
+
+struct SoundLibraries {
+#define NIL_ALSA_FUNCTIONS(X) \
+  X(int, snd_pcm_open, (void **, const char *, int, int)) \
+  X(int, snd_pcm_set_params, (void *, int, int, unsigned, unsigned, int, unsigned)) \
+  X(long, snd_pcm_writei, (void *, const void *, unsigned long)) X(int, snd_pcm_recover, (void *, int, int)) \
+  X(int, snd_pcm_drop, (void *)) X(int, snd_pcm_close, (void *))
+#define NIL_DECLARE(type, name, parameters) type(*name) parameters = nullptr;
+  NIL_ALSA_FUNCTIONS(NIL_DECLARE)
+#undef NIL_DECLARE
+  SoundMessage (*set_local)(SoundMessage) = nullptr;
+  bool ready = false;
+
+  SoundLibraries() {
+    void *alsa = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!alsa) return;
+#define NIL_LOAD(type, name, parameters) if (!(name = reinterpret_cast<decltype(name)>(dlsym(alsa, #name)))) return;
+    NIL_ALSA_FUNCTIONS(NIL_LOAD)
+#undef NIL_LOAD
+#undef NIL_ALSA_FUNCTIONS
+    set_local = reinterpret_cast<decltype(set_local)>(dlsym(alsa, "snd_lib_error_set_local"));
+    ready = true;
+  }
+};
+const SoundLibraries &sound_libraries() { static const SoundLibraries all; return all; }
+
+// Missing output is normal for a game. Leave the host's process-wide ALSA
+// handler alone, even on older libraries without a thread-local handler.
+struct QuietSound {
+  const SoundLibraries &api;
+  SoundMessage previous;
+  explicit QuietSound(const SoundLibraries &sound)
+      : api(sound), previous(api.set_local ? api.set_local(&ignore_message) : nullptr) {}
+  ~QuietSound() { if (api.set_local) api.set_local(previous); }
+};
 
 std::string key_name(unsigned long symbol) {
   if (symbol >= 'A' && symbol <= 'Z') return std::string(1, char(symbol + 32));
@@ -417,13 +442,16 @@ public:
   bool embedded() const override { return embedded_; }
 
   bool start_sound(Mixer mixer, void *context) override {
-    auto &api = libraries();
+    const auto &api = sound_libraries();
+    if (!api.ready) return false;
+    const QuietSound quiet(api);
     // Format 14 is 32 bit floating, access 3 interleaved; 40 ms of buffer.
-    if (!api.sound || api.snd_pcm_open(&pcm_, "default", 0, 0) < 0) { pcm_ = nullptr; return false; }
+    if (api.snd_pcm_open(&pcm_, "default", 0, 0) < 0) { pcm_ = nullptr; return false; }
     if (api.snd_pcm_set_params(pcm_, 14, 3, 2, 48000, 1, 40000) < 0) { api.snd_pcm_close(pcm_); pcm_ = nullptr; return false; }
     playing_ = true;
     sound_ = std::thread([this, mixer, context] {
-      auto &api = libraries();
+      const auto &api = sound_libraries();
+      const QuietSound quiet(api);
       float samples[480 * 2];
       while (playing_) {
         mixer(context, samples, 480);
@@ -436,7 +464,11 @@ public:
   void stop_sound() override {
     playing_ = false;
     if (sound_.joinable()) sound_.join();
-    if (pcm_) { libraries().snd_pcm_drop(pcm_); libraries().snd_pcm_close(pcm_); pcm_ = nullptr; }
+    if (pcm_) {
+      const auto &api = sound_libraries();
+      const QuietSound quiet(api);
+      api.snd_pcm_drop(pcm_); api.snd_pcm_close(pcm_); pcm_ = nullptr;
+    }
   }
 
 private:

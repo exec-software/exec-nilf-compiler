@@ -39,6 +39,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [Signed integer casts to text](docs/design/NIL-0245-signed-text-casts.md)
 - [Hosted scalar text conversions](docs/design/NIL-0248-hosted-text-casts.md)
 - [Single Unicode scalar conversions](docs/design/NIL-0253-hosted-unicode-scalars.md)
+- [Game audio on first playback](docs/design/NIL-0255-defer-game-audio.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package

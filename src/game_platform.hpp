@@ -65,8 +65,8 @@ public:
   // Looks up an OpenGL (ES) function.
   virtual void *function(const char *name) = 0;
   virtual bool embedded() const = 0; // OpenGL ES rather than desktop OpenGL
-  // Starts 48 kHz stereo output. A computer without sound is not an error for
-  // a game, so false only means silence.
+  // Called once on first playback to start 48 kHz stereo output. Returning
+  // false means silence. stop_sound must also work if nothing was played.
   virtual bool start_sound(Mixer mixer, void *context) = 0;
   virtual void stop_sound() = 0;
 };
