@@ -20,6 +20,9 @@ the driver knows the set of directly supplied and imported pages.
 Diagnose imported scripts, library output, a late module header,
 multiple scratch pages and competing entries as `NIL0005`. Analysis
 uses the same decision, including unsaved editor buffers.
+The mixed-entry diagnostic identifies declarations and imports as the
+permitted companions to `main`. Notebook definition cells supply their own
+entry and rely on this guidance when someone enters a statement.
 
 Lower one ordered block into an ordinary zero-argument `main` returning
 `i32`. Reuse the checker's structural exit test before adding a zero

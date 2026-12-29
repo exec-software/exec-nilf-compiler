@@ -147,6 +147,8 @@ end fn
             report = json.loads(result.stdout)
             error = next(d for d in report["diagnostics"] if d["code"] == "NIL0005")
             self.assertEqual(error["path"], str(source_path))
+            # Definition cells compile alongside a notebook-generated main.
+            self.assertIn("declarations and imports", error["message"])
             self.assertEqual(error["start"], source.index("say" if lang == "matrix" else "println"))
         bad = self.write("bad.ny", "let x = 2\nprintln(x)\nlet y = x\ny = 10\n")
         result = self.invoke(TOOLS.compiler, "--no-bundle", bad, "-o", self.root / "bad.nil", status=1)

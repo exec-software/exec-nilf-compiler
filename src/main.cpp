@@ -1678,7 +1678,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
   }
   if (scratch && has_main)
-    return entry_error(*scratch, scratch_line, "Choose either an explicit 'main' or scratchpad statements");
+    return entry_error(*scratch, scratch_line,
+        "Only declarations and imports can accompany an explicit 'main'. "
+        "Move scratchpad statements into 'main' or remove the entry function");
   if (scratch) lower_scratchpad(*scratch->program, scratch_line);
 
   // ... (existing module resolution and topological sort)
