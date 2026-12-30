@@ -77,3 +77,13 @@ declaring an operator, public and selective imports, and a real
 `nil.std.hive` graph whose third operation produces node 5. Negative
 cases cover malformed metadata, duplicate or hidden functions,
 primitive overrides, argument shape and effect checks.
+
+## Optional native route
+
+An empty generator expression left an empty argument in the LLVM-off
+CTest command. The test driver rejected it before checking either VM
+route. Select the optional `--native` flag at configure time, since
+LLVM support is fixed for the build tree. This adds a small CMake
+branch and keeps the driver strict. Run `nil.record-operators` with
+`NIL_ENABLE_LLVM` both off and on and check that only the latter
+command includes `--native`.

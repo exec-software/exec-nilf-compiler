@@ -409,12 +409,15 @@ if(BUILD_TESTING)
                 --hive-root "${CMAKE_CURRENT_SOURCE_DIR}/../hive"
                 --nilstd "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src")
         set_tests_properties(nil.kernels PROPERTIES LABELS "ny;matrix;hive;routes" TIMEOUT 240)
+        set(record_operator_mode)
+        if(NIL_ENABLE_LLVM)
+            set(record_operator_mode --native)
+        endif()
         add_test(NAME nil.record-operators
             COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/record_operators.py"
                 ${authoring_tools} --nilstd "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src"
-                $<$<BOOL:${NIL_ENABLE_LLVM}>:--native>
-            COMMAND_EXPAND_LISTS)
+                ${record_operator_mode})
         set_tests_properties(nil.record-operators PROPERTIES LABELS "ny;matrix;hive;routes" TIMEOUT 180)
         add_test(NAME matrix.expression-joins
             COMMAND "${Python3_EXECUTABLE}" -I -B
