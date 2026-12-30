@@ -4,6 +4,7 @@
 #include "ast.hpp"
 #include "closure_lowering.hpp"
 #include "expression_rewriter.hpp"
+#include "kernel_lowering.hpp"
 #include <algorithm>
 
 namespace ny {
@@ -42,6 +43,8 @@ vector<string> targets(const ast_annotation &a, const authoring_error &report) {
     report(a.line, a.has_name("decorate")
                        ? "Expected @decorate(result_function) or "
                          "@decorate(result_function, before_function)"
+                   : a.has_name("kernel")
+                       ? "Expected @kernel(builder_name)"
                        : "Expected @signature(accessor_name)");
     return {};
   }
@@ -199,13 +202,15 @@ bool lower_authoring(ast_program &program, const authoring_error &report) {
   // The checker permits some identical declarations across pages. Generated
   // symbols, on the other hand, must never replace a user declaration.
   unordered_map<string, unordered_set<string>> occupied;
+  unordered_set<string> hive_imports;
   string page;
   auto unsupported = [&](const ast_decl &d) {
     for (auto &a : d.annotations) {
-      if (a.has_name("signature") || a.has_name("decorate")) {
+      if (a.has_name("signature") || a.has_name("decorate") ||
+          a.has_name("kernel")) {
         used = true;
-        report(a.line,
-               "@signature and @decorate require a free function declaration");
+        report(a.line, "@signature, @decorate and @kernel require a free "
+                       "function declaration");
       }
     }
   };
@@ -218,6 +223,10 @@ bool lower_authoring(ast_program &program, const authoring_error &report) {
       occupied[page].insert(fn->name);
       continue;
     }
+    if (auto dependency = dynamic_cast<ast_import_decl *>(d.get()))
+      if (dependency->module_path == "nil::std::hive" &&
+          dependency->names.empty())
+        hive_imports.insert(page);
     unsupported(*d);
     if (auto var = dynamic_cast<ast_variable_decl *>(d.get()))
       occupied[page].insert(var->name);
@@ -244,23 +253,52 @@ bool lower_authoring(ast_program &program, const authoring_error &report) {
     if (!fn)
       continue;
     vector<vector<string>> hooks;
+    optional<string> kernel;
     auto &annotations = fn->annotations;
     annotations.erase(
         remove_if(annotations.begin(), annotations.end(),
                   [&](const ast_annotation &a) {
-                    if (!a.has_name("decorate") && !a.has_name("signature"))
+                    if (!a.has_name("decorate") && !a.has_name("signature") &&
+                        !a.has_name("kernel"))
                       return false;
                     used = true;
                     auto names = targets(a, report);
                     if (!names.empty()) {
                       if (a.has_name("signature"))
                         signature(*fn, names.front(), a.line, decls);
-                      else
+                      else if (a.has_name("kernel")) {
+                        if (kernel)
+                          report(a.line, "Use only one @kernel per function");
+                        kernel = names.front();
+                      } else
                         hooks.push_back(std::move(names));
                     }
                     return true;
                   }),
         annotations.end());
+    if (kernel) {
+      auto valid_name = [](const string &s) {
+        return identifier(s) && s.size() <= 255 && s.rfind("__hvb_", 0) != 0;
+      };
+      if (!valid_name(fn->name) ||
+          any_of(fn->params.begin(), fn->params.end(),
+                 [&](const ast_param &p) { return !valid_name(p.name); }))
+        report(fn->line, "@kernel requires non-reserved ASCII graph names up "
+                         "to 255 bytes");
+      else if (any_of(
+                   annotations.begin(), annotations.end(), [](const auto &a) {
+                     return a.has_name("intrinsic") || a.has_name("interop") ||
+                            a.has_name("extern") || a.has_name("nil_import");
+                   }))
+        report(fn->line, "@kernel requires a NIL implementation");
+      else if (!hive_imports.count(page))
+        report(fn->line, "@kernel requires an explicit import of nil.std.hive");
+      else if (!hooks.empty())
+        report(fn->line,
+               "@kernel cannot omit the behavior of a @decorate hook");
+      else if (auto builder = detail::kernel_builder(*fn, *kernel, report))
+        decls.push_back(std::move(builder));
+    }
     if (!hooks.empty()) {
       const auto index = overloads[page + "::" + fn->name]++;
       decorate(*fn, "$ny.decorated." + fn->name + "." + to_string(index), hooks,

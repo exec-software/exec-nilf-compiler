@@ -86,3 +86,7 @@ for provenance and compatibility checks. Submit source changes here and
 update the framework pin in a separate review.
 
 [Contributors](contributors.md) · [MIT license](LICENSE) · [Security](SECURITY.md) · [Support Execute Software on Ko-fi](https://ko-fi.com/execsoftware)
+
+Use [kernel builders](docs/design/NIL-0271-kernel-builders.md) to call an
+integer function normally and build an editable Hivemind graph from the
+same body. The guide includes Ny, Matrix and Hivemind examples.
