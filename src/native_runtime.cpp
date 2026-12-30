@@ -49,6 +49,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -156,6 +157,9 @@ struct runtime_context {
   std::vector<std::unique_ptr<nyrt_array>> arrays;
   std::vector<std::unique_ptr<nyrt_buffer>> buffers;
   std::vector<allocation> allocations;
+  // Only text with interior zero bytes needs extra metadata. Literal addresses
+  // live for the invocation. Owned entries follow the allocation, including GC.
+  std::unordered_map<const void *, std::size_t> counted_text;
   std::vector<roots> frames;
   std::optional<fault> pending_fault;
   std::vector<fault_frame> fault_frames;
@@ -561,16 +565,38 @@ void *allocate_owned(std::uint64_t requested_size,
   return storage;
 }
 
-const char *own_string(std::string_view value) noexcept {
-  if (value.size() == std::numeric_limits<std::size_t>::max())
+// Preserve the pointer-sized native ABI, including ordinary C strings supplied
+// by a host. Never inspect a prefix before a possibly foreign pointer.
+std::string_view text_view(const char *text) noexcept {
+  if (!text) return {};
+  if (!context.counted_text.empty()) {
+    const auto found = context.counted_text.find(text);
+    if (found != context.counted_text.end()) return {text, found->second};
+  }
+  return std::string_view(text);
+}
+
+bool remember_text(const char *text, std::size_t size) noexcept {
+  try {
+    const auto entry = context.counted_text.emplace(text, size);
+    return entry.second || entry.first->second == size;
+  } catch (...) { return false; }
+}
+
+const char *own_string(std::string_view value, std::string_view suffix = {}) noexcept {
+  if (value.size() == std::numeric_limits<std::size_t>::max() ||
+      suffix.size() > std::numeric_limits<std::size_t>::max() - value.size() - 1)
     return nullptr;
-  auto *storage = static_cast<char *>(
-      allocate_owned(static_cast<std::uint64_t>(value.size()) + 1U, "text"));
-  if (storage == nullptr)
+  const auto size = value.size() + suffix.size();
+  auto *storage = static_cast<char *>(allocate_owned(size + 1, "text"));
+  if (storage == nullptr) return nullptr;
+  if (!value.empty()) std::memcpy(storage, value.data(), value.size());
+  if (!suffix.empty()) std::memcpy(storage + value.size(), suffix.data(), suffix.size());
+  storage[size] = '\0';
+  if (std::memchr(storage, 0, size) && !remember_text(storage, size)) {
+    nyrt_free(storage);
     return nullptr;
-  if (!value.empty())
-    std::memcpy(storage, value.data(), value.size());
-  storage[value.size()] = '\0';
+  }
   return storage;
 }
 
@@ -686,7 +712,7 @@ bool process_arguments(const void *arguments, std::vector<std::string> &argv,
       set_error(error, std::string(operation) + ": every argument must be text");
       return false;
     }
-    argv.emplace_back(value);
+    argv.emplace_back(text_view(value));
   }
   return true;
 }
@@ -707,7 +733,7 @@ std::int32_t try_decimal_integer(const char *text, Integer *value_out,
   };
   if (text == nullptr || value_out == nullptr)
     return fail("invalid arguments");
-  const auto parsed = ny::detail::parse_signed_integer(text, 10, false);
+  const auto parsed = ny::detail::parse_signed_integer(text_view(text), 10, false);
   if (!parsed.ok) return fail(parsed.error);
   if (parsed.value < std::numeric_limits<Integer>::min() ||
       parsed.value > std::numeric_limits<Integer>::max())
@@ -842,9 +868,9 @@ std::int32_t game_result(Value *value, const char **error, Invoke invoke) noexce
   } catch (const std::invalid_argument &invalid) { set_error(error, invalid.what()); return 0; }
   catch (...) { *error = "game: host allocation failed"; return 0; }
 }
-const char *game_text(const char *text) {
+std::string game_text(const char *text) {
   if (!text) throw std::invalid_argument("game: text argument is null");
-  return text;
+  return std::string(text_view(text));
 }
 } // namespace
 namespace {
@@ -877,9 +903,9 @@ std::int32_t ui_text_result(const char **value, const char **error,
   } catch (const std::invalid_argument &invalid) { set_error(error, invalid.what()); return 0; }
   catch (...) { *error = "ui: host allocation failed"; return 0; }
 }
-const char *ui_text_argument(const char *text) {
+std::string ui_text_argument(const char *text) {
   if (!text) throw std::invalid_argument("ui: expected text argument");
-  return text;
+  return std::string(text_view(text));
 }
 template <typename Invoke>
 std::int32_t webview_number_result(std::int64_t *value, const char **error,
@@ -910,9 +936,9 @@ std::int32_t webview_text_result(const char **value, const char **error,
   } catch (const std::invalid_argument &invalid) { set_error(error, invalid.what()); return 0; }
   catch (...) { *error = "webview: host allocation failed"; return 0; }
 }
-const char *webview_text_argument(const char *text) {
+std::string webview_text_argument(const char *text) {
   if (!text) throw std::invalid_argument("webview: expected text argument");
-  return text;
+  return std::string(text_view(text));
 }
 } // namespace
 
@@ -927,7 +953,8 @@ std::int32_t nyrt_display_v1(const char *operation, const char *text,
   *error = nullptr;
   if (!operation || !text) { *error = "display: missing text argument"; return 0; }
   try {
-    auto result = context.display.invoke(operation, {a0, a1, a2, a3, a4, a5, a6, a7}, text);
+    auto result = context.display.invoke(text_view(operation), {a0, a1, a2, a3, a4, a5, a6, a7},
+                                         std::string(text_view(text)));
     if (!result.error.empty()) { set_error(error, result.error); return 0; }
     *value = result.number;
     return 1;
@@ -1162,7 +1189,7 @@ std::int32_t nyrt_ui_v1_close(std::int64_t window,
 
 
 std::int64_t nyrt_db2_available(const char *driver) noexcept {
-  try { return driver && ny::database::available(driver) ? 1 : 0; }
+  try { return driver && ny::database::available(std::string(text_view(driver))) ? 1 : 0; }
   catch (...) { return 0; }
 }
 std::int32_t nyrt_db2_open(const char *driver, const char *address,
@@ -1170,7 +1197,7 @@ std::int32_t nyrt_db2_open(const char *driver, const char *address,
   if (!value || !error) return 0;
   *value = 0; *error = nullptr;
   try {
-    auto result = context.databases.open(driver ? driver : "", address ? address : "", timeout_ms);
+    auto result = context.databases.open(std::string(text_view(driver)), std::string(text_view(address)), timeout_ms);
     if (!result) { set_error(error, result.error); return 0; }
     *value = result.number; return 1;
   } catch (...) { *error = "database: host allocation failed"; return 0; }
@@ -1193,10 +1220,10 @@ std::int32_t nyrt_db2_execute(std::int64_t connection, const char *sql,
     std::vector<bool> flags;
     for (std::int64_t i = 0; i < count; ++i) {
       const char *text = reinterpret_cast<const char *>(nyrt_array_get(parameters, NYRT_ARRAY_TEXT, i));
-      values.emplace_back(text ? text : "");
+      values.emplace_back(text_view(text));
       flags.push_back(nyrt_array_get(nulls, NYRT_ARRAY_BOOL, i) != 0);
     }
-    auto result = context.databases.execute(connection, sql ? sql : "", values, flags, timeout_ms);
+    auto result = context.databases.execute(connection, std::string(text_view(sql)), values, flags, timeout_ms);
     if (!result) { set_error(error, result.error); return 0; }
     *value = result.number; return 1;
   } catch (...) { *error = "database: host allocation failed"; return 0; }
@@ -1334,6 +1361,7 @@ void nyrt_context_end() noexcept {
   for (const auto &allocation : context.allocations)
     std::free(allocation.data);
   std::vector<runtime_context::allocation>().swap(context.allocations);
+  decltype(context.counted_text)().swap(context.counted_text);
   std::vector<runtime_context::roots>().swap(context.frames);
   context.allocated_since_collection = 0;
   std::vector<std::string>().swap(context.arguments);
@@ -1356,11 +1384,31 @@ void nyrt_profile_site(const char *file, const char *function,
   std::exit(1);
 }
 
+const char *nyrt_text_literal(const char *text, std::uint64_t size) noexcept {
+  if (!text || size >= std::numeric_limits<std::size_t>::max() ||
+      !remember_text(text, static_cast<std::size_t>(size)))
+    nyrt_fail("NIL native runtime error: invalid or unrepresentable text literal\n");
+  return text;
+}
+
+const char *nyrt_text_concat(const char *left, const char *right) noexcept {
+  if (left && right) {
+    if (auto *joined = own_string(text_view(left), text_view(right))) return joined;
+  }
+  nyrt_fail("NIL native runtime error: cannot concatenate text\n");
+}
+
+const char *nyrt_text_c_str(const char *text) noexcept {
+  if (text_view(text).find('\0') != std::string_view::npos)
+    nyrt_fail("NIL native runtime error: external C string cannot contain NUL\n");
+  return text;
+}
+
 const char *nyrt_text_substr(const char *text, std::int64_t start,
                            std::int64_t count) noexcept {
   if (text == nullptr)
     return nullptr;
-  const std::string_view value(text);
+  const auto value = text_view(text);
   const auto begin = static_cast<std::uint64_t>(std::max<std::int64_t>(start, 0));
   if (begin >= value.size() || count <= 0)
     return own_string("");
@@ -1394,7 +1442,7 @@ const char *nyrt_text_f64(double value) noexcept {
 
 std::int64_t nyrt_cast_integer_text(const char *value) noexcept {
   if (value) {
-    const auto parsed = ny::detail::parse_signed_integer(value, 10, false);
+    const auto parsed = ny::detail::parse_signed_integer(text_view(value), 10, false);
     if (parsed.ok) return parsed.value;
   }
   nyrt_fail("NIL native runtime error: CAST: text is not a complete decimal i64 value\n");
@@ -1405,7 +1453,7 @@ double nyrt_cast_float_text(const char *value, std::int32_t binary32) noexcept {
     nyrt_fail("NIL native runtime error: CAST: invalid floating-point target\n");
   try {
     if (value) {
-      const auto parsed = ny::parse_finite_f64(value);
+      const auto parsed = ny::parse_finite_f64(std::string(text_view(value)));
       if (parsed) return binary32 ? ny::binary32_round(*parsed) : *parsed;
     }
   } catch (...) {
@@ -1458,19 +1506,14 @@ std::int64_t nyrt_bool_f64(double value) noexcept {
 }
 
 std::int64_t nyrt_bool_text(const char *value) noexcept {
-  if (value) {
-    char normalized[6] = {};
-    std::size_t length = 0;
-    while (length < sizeof(normalized) - 1 && value[length]) {
-      normalized[length] = static_cast<char>(std::tolower(
-          static_cast<unsigned char>(value[length])));
-      ++length;
-    }
-    if (value[length] == '\0') {
-      const std::string_view text(normalized, length);
-      if (text == "true" || text == "yes" || text == "1" || text == "on") return 1;
-      if (text == "false" || text == "no" || text == "0" || text == "off") return 0;
-    }
+  const auto input = text_view(value);
+  if (input.size() <= 5) {
+    char normalized[5];
+    for (std::size_t i = 0; i < input.size(); ++i)
+      normalized[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(input[i])));
+    const std::string_view text(normalized, input.size());
+    if (text == "true" || text == "yes" || text == "1" || text == "on") return 1;
+    if (text == "false" || text == "no" || text == "0" || text == "off") return 0;
   }
   nyrt_fail("NIL native runtime error: text is not a recognized bool value; expected true/false, yes/no, 1/0, or on/off (case-insensitive, no surrounding whitespace)\n");
 }
@@ -1536,9 +1579,7 @@ std::uint64_t nyrt_any_v1_unbox(const void *box, const char *type,
 
 [[noreturn]] void nyrt_panic(const char *message) noexcept {
   std::fputs("NIL native runtime error: panic: ", stderr);
-  if (message != nullptr)
-    std::fputs(message, stderr);
-  std::fputc('\n', stderr);
+  nyrt_write_stderr(message, 1);
   nyrt_fail(nullptr);
 }
 
@@ -1557,9 +1598,7 @@ void *nyrt_mem_copy(void *destination, const void *source,
 }
 
 std::uint64_t nyrt_str_length(const char *text) noexcept {
-  if (text == nullptr)
-    return 0;
-  return static_cast<std::uint64_t>(std::strlen(text));
+  return text_view(text).size();
 }
 
 std::int32_t nyrt_str_compare(const char *left, const char *right) noexcept {
@@ -1568,7 +1607,7 @@ std::int32_t nyrt_str_compare(const char *left, const char *right) noexcept {
       return 0;
     return left != nullptr ? 1 : -1;
   }
-  const int ordering = std::strcmp(left, right);
+  const int ordering = text_view(left).compare(text_view(right));
   // Only the sign is part of the contract, so it is normalized here rather
   // than passing libc's magnitude through as if it meant something.
   if (ordering == 0)
@@ -1583,6 +1622,7 @@ std::int32_t nyrt_free(void *pointer) noexcept {
       context.allocations.end(), [pointer](const auto &item) { return item.data == pointer; });
   if (allocation == context.allocations.end())
     return 0;
+  context.counted_text.erase(allocation->data);
   context.profile.release(allocation->data);
   std::free(allocation->data);
   context.allocations.erase(allocation);
@@ -1830,6 +1870,7 @@ void nyrt_collect() noexcept {
     context.allocations.erase(std::remove_if(context.allocations.begin(),
         context.allocations.end(), [&](const auto &item) {
           if (live(item.data)) return false;
+          context.counted_text.erase(item.data);
           context.profile.release(item.data);
           std::free(item.data);
           return true;
@@ -1884,15 +1925,17 @@ const char *nyrt_arg(std::int64_t index) noexcept {
 }
 
 void nyrt_write_stdout(const char *text, std::int32_t newline) noexcept {
-  if (text != nullptr)
-    std::fputs(text, stdout);
+  const auto bytes = text_view(text);
+  if (!bytes.empty())
+    std::fwrite(bytes.data(), 1, bytes.size(), stdout);
   if (newline != 0)
     std::fputc('\n', stdout);
 }
 
 void nyrt_write_stderr(const char *text, std::int32_t newline) noexcept {
-  if (text != nullptr)
-    std::fputs(text, stderr);
+  const auto bytes = text_view(text);
+  if (!bytes.empty())
+    std::fwrite(bytes.data(), 1, bytes.size(), stderr);
   if (newline != 0)
     std::fputc('\n', stderr);
 }
@@ -1905,10 +1948,6 @@ const char *nyrt_read_line() noexcept {
     std::string line;
     if (!std::getline(std::cin, line))
       nyrt_fail("NIL native runtime error: console.read_line: input is unavailable or reached EOF\n");
-    // Native text is a NUL-terminated ABI. Never turn a valid input prefix
-    // into an apparently successful read by silently dropping the suffix.
-    if (line.find('\0') != std::string::npos)
-      nyrt_fail("NIL native runtime error: console.read_line: embedded NUL is unsupported by native text\n");
     if (const char *result = own_string(line))
       return result;
   } catch (const std::ios_base::failure &) {
@@ -1933,7 +1972,7 @@ std::int32_t nyrt_process_run_foreground_v1(
   try {
     std::vector<std::string> argv;
     if (!process_arguments(arguments, argv, "process.run_foreground", error)) return 0;
-    const auto result = ny::process_capture::run_foreground(program, argv);
+    const auto result = ny::process_capture::run_foreground(std::string(text_view(program)), argv);
     if (!result.error.empty()) {
       set_error(error, result.error);
       return 0;
@@ -1961,16 +2000,9 @@ std::int32_t nyrt_process_run_v1(
   try {
     std::vector<std::string> argv;
     if (!process_arguments(arguments, argv, "process.run", error)) return 0;
-    const auto result = ny::process_capture::run(program, argv, timeout_ms);
+    const auto result = ny::process_capture::run(std::string(text_view(program)), argv, timeout_ms);
     if (!result.error.empty()) {
       set_error(error, result.error);
-      return 0;
-    }
-    // Native text is NUL-terminated. Never hand out a successful prefix of
-    // binary output as though it were the complete captured text.
-    if (result.out.find('\0') != std::string::npos ||
-        result.err.find('\0') != std::string::npos) {
-      set_error(error, "process.run: native text cannot represent NUL in captured output");
       return 0;
     }
     const auto *stdout_text = own_string(result.out);
@@ -1992,8 +2024,8 @@ std::int32_t nyrt_process_run_v1(
 void *nyrt_nildata_v1_request(const char *operation, const char *source,
                               const char *argument, std::int64_t index) noexcept {
   try {
-    const auto result = nil::data::request(operation ? operation : "",
-        source ? source : "", argument ? argument : "", index);
+    const auto result = nil::data::request(std::string(text_view(operation)),
+        std::string(text_view(source)), std::string(text_view(argument)), index);
     auto *array = nyrt_array_new(NYRT_ARRAY_TEXT,
                                  static_cast<std::int64_t>(result.size()));
     if (!array) nyrt_fail("NIL native runtime error: NILData result allocation failed\n");
@@ -2010,7 +2042,7 @@ void *nyrt_nildata_v1_request(const char *operation, const char *source,
 
 const char *nyrt_regex_validate(const char *pattern) noexcept {
   try {
-    const auto error = ny::patterns::validate(pattern ? pattern : "");
+    const auto error = ny::patterns::validate(text_view(pattern));
     if (error.empty()) return "";
     if (const auto *owned = own_string(error)) return owned;
   } catch (...) {}
@@ -2020,7 +2052,7 @@ const char *nyrt_regex_validate(const char *pattern) noexcept {
 void *nyrt_regex_search(const char *pattern, const char *input,
                        std::int64_t start, std::int64_t full) noexcept {
   try {
-    const auto found = ny::patterns::search(pattern ? pattern : "", input ? input : "", start, full != 0);
+    const auto found = ny::patterns::search(text_view(pattern), text_view(input), start, full != 0);
     const auto count = 1 + found.spans.size() * 2;
     auto *array = nyrt_array_new(NYRT_ARRAY_I64, static_cast<std::int64_t>(count));
     if (!array) nyrt_fail("NIL native runtime error: regex result allocation failed\n");
@@ -2036,7 +2068,7 @@ void *nyrt_regex_search(const char *pattern, const char *input,
 }
 
 std::int64_t nyrt_regex_group_index(const char *pattern, const char *name) noexcept {
-  try { return ny::patterns::group_index(pattern ? pattern : "", name ? name : ""); }
+  try { return ny::patterns::group_index(text_view(pattern), text_view(name)); }
   catch (...) { return -1; }
 }
 
@@ -2317,7 +2349,7 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
   if (error) *error = nullptr;
   if (!operation || !value || !error) return 0;
   try {
-    const std::string name(operation);
+    const std::string name(text_view(operation));
     if (!ny::ordinary_io::intrinsic(name)) {
       set_error(error, "ordinary I/O: unknown operation");
       return 0;
@@ -2326,9 +2358,9 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       set_error(error, name + ": " + message);
       return std::int32_t{0};
     };
-    auto text = [](std::uint64_t word) -> const char * {
+    auto text = [](std::uint64_t word) {
       if (!word) throw std::invalid_argument("ordinary I/O: null text argument");
-      return reinterpret_cast<const char *>(static_cast<std::uintptr_t>(word));
+      return text_view(reinterpret_cast<const char *>(static_cast<std::uintptr_t>(word)));
     };
     auto output_text = [&](std::string_view result) {
       const char *owned = own_string(result);
@@ -2336,6 +2368,16 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       *value = reinterpret_cast<std::uintptr_t>(owned);
       return std::int32_t{1};
     };
+    using ny::ordinary_io::PathFailure;
+    switch (ny::ordinary_io::check_paths(name, [&](unsigned index) {
+      return text(index == 0 ? first : second).find('\0') != std::string_view::npos;
+    })) {
+    case PathFailure::error: return fail("path must not contain a NUL byte");
+    case PathFailure::unavailable: return 1; // false
+    case PathFailure::invalid_handle: *value = static_cast<std::uint64_t>(-1); return 1;
+    case PathFailure::empty_text: return output_text("");
+    case PathFailure::none: break;
+    }
     auto host_path = [&](std::uint64_t word, bool fold_separators = false) {
       std::string path(text(word));
       nil::detail::valid_utf8(path);
@@ -2365,20 +2407,16 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
         else return fail("unsupported operation");
       }
       if (!answer.ok()) { set_error(error, answer.error); return 0; }
-      if (name == "terminal.read_available") {
-        if (answer.bytes.find('\0') != std::string::npos)
-          return fail("native text cannot contain NUL");
-        return output_text(answer.bytes);
-      }
+      if (name == "terminal.read_available") return output_text(answer.bytes);
       *value = name == "terminal.begin_raw" || name == "terminal.end_raw"
                    ? 1 : static_cast<std::uint64_t>(answer.value);
       return 1;
     }
 
     if (name == "text.byte_at") {
-      const auto *input = text(first);
+      const auto input = text(first);
       const auto index = static_cast<std::int64_t>(second);
-      const auto size = std::strlen(input);
+      const auto size = input.size();
       *value = index < 0 || static_cast<std::uint64_t>(index) >= size
                    ? static_cast<std::uint64_t>(-1)
                    : static_cast<unsigned char>(input[index]);
@@ -2386,7 +2424,6 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
     }
     if (name == "text.from_byte") {
       if (first > 255) return output_text("");
-      if (first == 0) return fail("native text cannot contain NUL");
       const char octet = static_cast<char>(static_cast<unsigned char>(first));
       return output_text(std::string_view(&octet, 1));
     }
@@ -2399,12 +2436,10 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       if (!array->length) return output_text("");
       const std::string_view bytes(static_cast<const char *>(array->data),
                                    static_cast<std::size_t>(array->length));
-      if (bytes.find('\0') != std::string_view::npos)
-        return fail("native text cannot contain NUL");
       return output_text(bytes);
     }
     if (name == "text.to_bytes") {
-      const std::string_view bytes(text(first));
+      const auto bytes = text(first);
       if (bytes.size() > maximum_file_bytes) return fail("input exceeds size limit");
       auto *array = make_array(NYRT_ARRAY_U8, bytes.size());
       if (!array) return fail("allocation failed");
@@ -2433,13 +2468,13 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
     }
     if (name == "file.acquire_file_lock") {
       if (second > 1) return fail("create must be a bool");
-      const auto acquired = context.file_locks.acquire(text(first), second != 0);
+      const auto acquired = context.file_locks.acquire(std::string(text(first)), second != 0);
       if (!acquired.ok) { set_error(error, acquired.error); return 0; }
       *value = static_cast<std::uint64_t>(acquired.token);
       return 1;
     }
     if (name == "file.sync_directory") {
-      const auto synced = ny::detail::sync_directory_utf8(text(first));
+      const auto synced = ny::detail::sync_directory_utf8(std::string(text(first)));
       if (!synced.ok) { set_error(error, synced.error); return 0; }
       *value = 1;
       return 1;
@@ -2453,17 +2488,19 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
         const auto *data = static_cast<const char *>(array->data);
         bytes.assign(data, data + array->length);
       }
-      const auto written = ny::detail::write_file_durable_utf8(text(first), bytes, third != 0);
+      const std::string path(text(first));
+      if (!ny::detail::valid_file_path(path))
+        return fail("path must be non-empty and contain no NUL byte");
+      const auto written = ny::detail::write_file_durable_utf8(path, bytes, third != 0);
       if (!written.ok) { set_error(error, written.error); return 0; }
       *value = 1;
       return 1;
     }
-    if (name == "random.hex") {
-      if (first > static_cast<std::uint64_t>(INT64_MAX))
-        return fail("ask for at least one byte");
-      // The same kernel entropy source and hex encoding the interpreter uses,
-      // so a draw does not depend on which route asked for it.
-      const auto drawn = ny::entropy_support::random_hex(static_cast<std::int64_t>(first));
+    if (name == "random.hex" || name == "random.bytes") {
+      const auto count = first <= static_cast<std::uint64_t>(INT64_MAX)
+                             ? static_cast<std::int64_t>(first) : -1;
+      const auto drawn = name == "random.hex" ? ny::entropy_support::random_hex(count)
+                                               : ny::entropy_support::random_bytes(count);
       if (!drawn.ok()) { set_error(error, drawn.error); return 0; }
       return output_text(std::string_view(drawn.bytes));
     }
@@ -2479,13 +2516,11 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
           return fail("input is unavailable");
         return 1;
       }
-      if (line.find('\0') != std::string::npos)
-        return fail("embedded NUL is unsupported by native text");
       if (!output_text(std::string_view(line))) return 0;
       return 2;
     }
     if (name == "file.create_private_directory") {
-      const auto created = ny::detail::create_private_directory_utf8(text(first));
+      const auto created = ny::detail::create_private_directory_utf8(std::string(text(first)));
       if (!created.ok) { set_error(error, created.error); return 0; }
       *value = 1;
       return 1;
@@ -2495,8 +2530,8 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       // An uninspectable entry is an error; a false verdict is a successful
       // inspection, so the two never collapse into one answer.
       const auto checked = name == "file.is_private_regular_file"
-                               ? ny::detail::private_regular_file_utf8(text(first))
-                               : ny::detail::private_directory_utf8(text(first));
+                               ? ny::detail::private_regular_file_utf8(std::string(text(first)))
+                               : ny::detail::private_directory_utf8(std::string(text(first)));
       if (!checked.ok) { set_error(error, checked.error); return 0; }
       *value = checked.value ? 1 : 0;
       return 1;
@@ -2547,7 +2582,8 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       constexpr std::size_t limit = 1024U * 1024U;
       if (name == "environment.get" || name == "environment.set" || name == "environment.unset") {
         const std::string key(text(first));
-        if (key.empty() || key.size() > 32767 || key.find('=') != std::string::npos)
+        if (key.empty() || key.size() > 32767 || key.find('=') != std::string::npos ||
+            key.find('\0') != std::string::npos)
           return fail("invalid variable name");
         if (name == "environment.get") {
 #ifdef _WIN32
@@ -2563,8 +2599,11 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
         }
         std::optional<std::string> entry;
         if (name == "environment.set") {
-          entry = text(second);
-          if (entry->size() > limit) return fail("value exceeds the 1 MiB safety limit");
+          const auto bytes = text(second);
+          if (bytes.size() > limit) return fail("value exceeds the 1 MiB safety limit");
+          if (bytes.find('\0') != std::string_view::npos)
+            return fail("value must not contain a NUL byte");
+          entry.emplace(bytes);
         }
 #ifdef _WIN32
         const bool changed = nil::detail::windows_environment_set(key, entry);
@@ -2822,7 +2861,7 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
     }
 
     if (name == "file.modified_at") {
-      const auto written = ny::file_time_support::modified_at(text(first));
+      const auto written = ny::file_time_support::modified_at(std::string(text(first)));
       if (!written) return fail("the file has no readable timestamp");
       *value = static_cast<std::uint64_t>(*written);
       return 1;
@@ -2861,8 +2900,6 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
       if (name == "file.read_text") {
         std::string contents(count, '\0');
         if (count && !input.read(contents.data(), static_cast<std::streamsize>(count))) return fail("short read");
-        if (contents.find('\0') != std::string::npos)
-          return fail("embedded NUL is unsupported by native text; use read_bytes");
         return output_text(contents);
       }
       auto *array = make_array(NYRT_ARRAY_U8, count);
@@ -2879,7 +2916,11 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
         if (!array) return fail("invalid byte array");
         data = static_cast<const char *>(array->data);
         size = array->length;
-      } else { data = text(second); size = std::strlen(data); }
+      } else {
+        const auto bytes = text(second);
+        data = bytes.data();
+        size = bytes.size();
+      }
       if (size > maximum_file_bytes) return fail("content exceeds the 512 MiB safety limit");
       std::ofstream output(path, std::ios::binary | (name == "file.append_text" ? std::ios::app : std::ios::trunc));
       if (!output) return fail("cannot open output file");
@@ -2914,7 +2955,7 @@ std::int32_t nyrt_list_rooted_directory_v1(
   };
   if (!entries_out || !root || !relative || maximum_entries < 0 ||
       (verified != 0 && verified != 1) ||
-      (verified ? !identity || !*identity : identity != nullptr))
+      (verified ? text_view(identity).empty() : identity != nullptr))
     return invalid();
 
   // The compiler resolves field names. Only accept a permutation of four
@@ -2926,7 +2967,8 @@ std::int32_t nyrt_list_rooted_directory_v1(
   }
   try {
     auto listed = ny::detail::list_rooted_directory_utf8(
-        root, relative, static_cast<std::uint64_t>(maximum_entries), verified ? identity : "");
+        std::string(text_view(root)), std::string(text_view(relative)),
+        static_cast<std::uint64_t>(maximum_entries), std::string(text_view(identity)));
     if (!listed.ok) {
       set_error(error_out, listed.error);
       return 0;
@@ -2974,7 +3016,7 @@ std::int32_t nyrt_inspect_rooted_directory_v1(
     return 0;
   }
   try {
-    auto directory = ny::detail::inspect_rooted_directory_utf8(root);
+    auto directory = ny::detail::inspect_rooted_directory_utf8(std::string(text_view(root)));
     if (!directory.ok) {
       set_error(error_out, directory.error);
       return 0;
@@ -3011,9 +3053,10 @@ static std::int32_t read_rooted_snapshot_impl(
   }
   try {
     const auto limit = static_cast<std::uint64_t>(maximum_bytes);
+    const std::string base(text_view(root)), path(text_view(relative));
     auto loaded = verified
-        ? ny::detail::read_verified_rooted_snapshot_utf8(root, identity, relative, limit)
-        : ny::detail::read_rooted_file_snapshot_utf8(root, relative, limit);
+        ? ny::detail::read_verified_rooted_snapshot_utf8(base, std::string(text_view(identity)), path, limit)
+        : ny::detail::read_rooted_file_snapshot_utf8(base, path, limit);
     if (!loaded.ok) {
       set_error(error_out, loaded.error);
       return 0;
@@ -3064,7 +3107,7 @@ std::int32_t nyrt_replace_rooted_snapshot(
   if (error_out) *error_out = nullptr;
   const auto *array = checked_array(content, NYRT_ARRAY_U8);
   if ((verified != 0 && verified != 1) ||
-      (verified ? (!identity || !*identity) : identity != nullptr) ||
+      (verified ? (text_view(identity).empty()) : identity != nullptr) ||
       !root || !relative || !digest || !array || !sha256_out || maximum_bytes < 0 ||
       static_cast<std::uint64_t>(maximum_bytes) > maximum_file_bytes ||
       array->length > static_cast<std::uint64_t>(maximum_bytes)) {
@@ -3088,8 +3131,9 @@ std::int32_t nyrt_replace_rooted_snapshot(
       return 0;
     }
     auto written = ny::detail::replace_rooted_snapshot_utf8(
-        root, relative, digest, bytes, static_cast<std::uint64_t>(maximum_bytes),
-        verified ? identity : "");
+        std::string(text_view(root)), std::string(text_view(relative)),
+        std::string(text_view(digest)), bytes, static_cast<std::uint64_t>(maximum_bytes),
+        std::string(text_view(identity)));
     if (!written.ok) {
       set_error(error_out, written.error);
       return 0;
@@ -3122,9 +3166,9 @@ std::int32_t nyrt_read_regular_bytes(const char *path,
     return 0;
   }
   try {
-    const std::string path_value(path);
+    const std::string path_value(text_view(path));
     if (!ny::detail::valid_file_path(path_value)) {
-      set_error(error_out, "file.read_regular_bytes: invalid arguments");
+      set_error(error_out, "file.read_regular_bytes: path must be non-empty and contain no NUL byte");
       return 0;
     }
     auto result = ny::detail::read_regular_file_bounded_utf8(
@@ -3161,9 +3205,9 @@ std::int32_t nyrt_write_bytes_atomic(const char *path, const void *value,
     return 0;
   }
   try {
-    const std::string path_value(path);
+    const std::string path_value(text_view(path));
     if (!ny::detail::valid_file_path(path_value)) {
-      set_error(error_out, "file.write_bytes_atomic: invalid arguments");
+      set_error(error_out, "file.write_bytes_atomic: path must be non-empty and contain no NUL byte");
       return 0;
     }
     const auto *data = static_cast<const char *>(array->data);
@@ -3202,8 +3246,6 @@ const char *nyrt_i64_to_text(std::int64_t value) noexcept {
 }
 
 const char *nyrt_convert_i32_to_char(std::int32_t value) noexcept {
-  if (value == 0)
-    nyrt_fail("NIL native runtime error: convert.i32_to_char: native text cannot contain NUL\n");
   try {
     const auto encoded = ny::detail::encode_utf8_scalar(value);
     if (!encoded)
@@ -3215,9 +3257,11 @@ const char *nyrt_convert_i32_to_char(std::int32_t value) noexcept {
 
 std::int32_t nyrt_convert_char_to_i32(const char *value) noexcept {
   if (value) {
-    // A fifth byte already proves that the input cannot be a single scalar.
+    // Bound the scan even for an uncounted, foreign C string.
+    const auto found = context.counted_text.find(value);
     std::size_t length = 0;
-    while (length < 5 && value[length]) ++length;
+    if (found != context.counted_text.end()) length = found->second;
+    else while (length < 5 && value[length]) ++length;
     const auto scalar = ny::detail::decode_single_utf8_scalar({value, length});
     if (scalar) return *scalar;
   }

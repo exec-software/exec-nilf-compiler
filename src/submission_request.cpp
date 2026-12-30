@@ -51,8 +51,8 @@ const std::vector<json> &array(const json &node, const std::string &path) {
   return node.array;
 }
 
-// Native text cannot represent an embedded NUL. Reject it even in unknown
-// fields, rather than letting a consumer see a truncated schema or name.
+// Submission documents forbid NUL even in unknown fields. Consumers that
+// use C strings must see the same schema and names as the decoder.
 void reject_nul(const json &node, const std::string &path) {
   if (node.type == json::kind::string && node.text.find('\0') != std::string::npos)
     fail(path, "embedded NUL is not supported");

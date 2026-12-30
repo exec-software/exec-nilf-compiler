@@ -9,8 +9,8 @@
 
 namespace ny::detail {
 
-// One shortest-form Unicode scalar. U+0000 is valid here. The native
-// NUL-terminated text boundary enforces its additional restriction.
+// One shortest-form Unicode scalar. U+0000 occupies one byte on all
+// hosted routes and is distinct from an empty input.
 inline std::optional<std::int32_t> decode_single_utf8_scalar(std::string_view text) noexcept {
   if (text.empty() || text.size() > 4)
     return std::nullopt;

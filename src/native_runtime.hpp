@@ -169,8 +169,14 @@ void nyrt_context_end() noexcept;
 void nyrt_profile_site(const char *file, const char *function,
                        std::uint64_t line) noexcept;
 [[noreturn]] void nyrt_fail(const char *message) noexcept;
-// Native text is NUL-free, byte-indexed UTF-8 storage. Substring clamps a
-// negative start/count to zero and clips count to the remaining byte length.
+// Hosted text is byte-indexed and may contain zero. Use nyrt_str_length to
+// obtain the payload size. The trailing zero is outside that count.
+// The compiler supplies immutable, invocation-lifetime literal storage.
+const char *nyrt_text_literal(const char *text, std::uint64_t size) noexcept;
+const char *nyrt_text_concat(const char *left, const char *right) noexcept;
+// Reject a lossy conversion at a foreign NUL-terminated string boundary.
+const char *nyrt_text_c_str(const char *text) noexcept;
+// Substring clamps negative offsets and counts to zero and clips to the payload.
 // Its result uses context-owned storage and participates in managed roots.
 const char *nyrt_text_substr(const char *text, std::int64_t start,
                            std::int64_t count) noexcept;
@@ -261,7 +267,7 @@ const char *nyrt_arg(std::int64_t index) noexcept;
 void nyrt_write_stdout(const char *text, std::int32_t newline) noexcept;
 void nyrt_write_stderr(const char *text, std::int32_t newline) noexcept;
 // Reads through LF, retaining any CR and accepting a final unterminated line.
-// The result is managed text; EOF, host errors and embedded NUL fail explicitly.
+// The result is managed text. EOF and host errors fail explicitly.
 const char *nyrt_read_line() noexcept;
 void nyrt_flush_stdout() noexcept;
 
@@ -404,13 +410,13 @@ std::int32_t nyrt_io_v1(const char *operation, std::uint64_t first,
 
 std::int32_t nyrt_try_i32(const char *text, std::int32_t *value_out,
                           const char **error_out) noexcept;
-// Additive conversion ABI. Native text is NUL-free; failures clear value_out
+// Decimal conversion consumes the full span. Failures clear value_out
 // and return a context-owned error using the same lifetime as nyrt_try_i32.
 std::int32_t nyrt_try_i64(const char *text, std::int64_t *value_out,
                           const char **error_out) noexcept;
 const char *nyrt_i32_to_text(std::int32_t value) noexcept;
 const char *nyrt_i64_to_text(std::int64_t value) noexcept;
-// Exactly one Unicode scalar encoded as UTF-8. Native text cannot carry NUL.
+// Exactly one Unicode scalar encoded as UTF-8, including U+0000.
 const char *nyrt_convert_i32_to_char(std::int32_t value) noexcept;
 std::int32_t nyrt_convert_char_to_i32(const char *value) noexcept;
 

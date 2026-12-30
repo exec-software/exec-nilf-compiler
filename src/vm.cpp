@@ -3446,6 +3446,27 @@ void VM::executeInstruction(const Instruction &instr) {
       return "";
     };
 
+    // Match native failure results before the filesystem can resolve a
+    // NUL-containing operand to the path preceding the first zero byte.
+    const auto path_has_nul = [&](std::size_t index) {
+      const auto *path = index < args.size() ? std::get_if<std::string>(&args[index]) : nullptr;
+      return path && path->find('\0') != std::string::npos;
+    };
+    using ordinary_io::PathFailure;
+    switch (ordinary_io::check_paths(fn_name, path_has_nul)) {
+    case PathFailure::error: {
+      EnumValue error;
+      error.variant_name = "Result::Error";
+      error.payloads.push_back(fn_name + ": path must not contain a NUL byte");
+      pushStack(error);
+      return;
+    }
+    case PathFailure::unavailable: pushStack(int64_t(0)); return;
+    case PathFailure::invalid_handle: pushStack(int64_t(-1)); return;
+    case PathFailure::empty_text: pushStack(std::string()); return;
+    case PathFailure::none: break;
+    }
+
     // ---- HAG: GPU compute through the dynamically loaded C ABI ----------
     //
     // The VM owns every buffer. A Matrix `pointer to byte` is a VM-virtual
@@ -5739,7 +5760,7 @@ void VM::executeInstruction(const Instruction &instr) {
       return;
     }
     if (fn_name == "dir.create") {
-      if (args.size() == 1) {
+      if (args.size() == 1 && !path_has_nul(0)) {
         std::error_code ec;
         pushStack(
             (int64_t)(fs::create_directories(get_str(args[0]), ec) ? 1 : 0));
@@ -5748,7 +5769,7 @@ void VM::executeInstruction(const Instruction &instr) {
       return;
     }
     if (fn_name == "dir.delete") {
-      if (args.size() == 1) {
+      if (args.size() == 1 && !path_has_nul(0)) {
         std::error_code ec;
         pushStack((int64_t)fs::remove_all(get_str(args[0]), ec));
       } else
@@ -5846,7 +5867,7 @@ void VM::executeInstruction(const Instruction &instr) {
       return;
     }
     if (fn_name == "dir.list") {
-      if (args.size() == 1) {
+      if (args.size() == 1 && !path_has_nul(0)) {
         std::string p = get_str(args[0]);
         ArrayValue arr;
         std::error_code ec;
@@ -5963,7 +5984,7 @@ void VM::executeInstruction(const Instruction &instr) {
       return;
     }
     if (fn_name == "dir.delete_all") {
-      if (args.size() == 1) {
+      if (args.size() == 1 && !path_has_nul(0)) {
         std::error_code ec;
         pushStack((int64_t)fs::remove_all(get_str(args[0]), ec));
       } else
@@ -5971,7 +5992,7 @@ void VM::executeInstruction(const Instruction &instr) {
       return;
     }
     if (fn_name == "dir.move") {
-      if (args.size() == 2) {
+      if (args.size() == 2 && !path_has_nul(0) && !path_has_nul(1)) {
         std::error_code ec;
         fs::rename(get_str(args[0]), get_str(args[1]), ec);
         pushStack((int64_t)(ec ? 0 : 1));
@@ -5985,7 +6006,7 @@ void VM::executeInstruction(const Instruction &instr) {
       return;
     }
     if (fn_name == "dir.set_current") {
-      if (args.size() == 1) {
+      if (args.size() == 1 && !path_has_nul(0)) {
         std::error_code ec;
         fs::current_path(get_str(args[0]), ec);
         pushStack((int64_t)(ec ? 0 : 1));
@@ -7781,6 +7802,11 @@ void VM::executeInstruction(const Instruction &instr) {
 
     // BUT replace_file_content logic needs to match exact block.
     // I am targeting lines 326-334 + ...
+    const auto require_c_string = [](const std::string &value) {
+      if (value.find('\0') != std::string::npos)
+        throw std::runtime_error("external C string cannot contain NUL");
+    };
+
     // Internal Modules
     if (lib_name == "std_env") {
       // Use args already collected above — do NOT re-pop from stack.
@@ -7882,7 +7908,8 @@ void VM::executeInstruction(const Instruction &instr) {
         int64_t result = 0;
 
         if (std::holds_alternative<std::string>(v)) {
-          std::string s = std::get<std::string>(v);
+          const auto &s = std::get<std::string>(v);
+          require_c_string(s);
           size_t bytes = s.size() + 1; // +1 for null terminator
 
           // Allocate heap block for the C-string
@@ -7945,6 +7972,14 @@ void VM::executeInstruction(const Instruction &instr) {
         }
       }
     }
+
+    // Only the legacy C ABI converts text to a zero-terminated pointer.
+    // Registered adapters and byte operations above receive counted values.
+    require_c_string(lib_name);
+    require_c_string(fn_name);
+    for (const auto &arg : args)
+      if (const auto *text = std::get_if<std::string>(&arg))
+        require_c_string(*text);
 
     // 1. Determine Return Type
     std::string ret_type = (instr.args.size() > 3) ? instr.args[3] : "i64";

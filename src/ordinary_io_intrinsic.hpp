@@ -13,6 +13,28 @@ struct Contract {
   Output output = Output::direct;
 };
 
+// Reject NUL before handing a path to a host interface that would see just
+// its prefix. Keep the public failure convention of each operation. Lexical
+// path operations do not touch the filesystem, and text payloads are counted.
+// Rooted, durable and lock operations have their own shared path validators.
+enum class PathFailure { none, error, unavailable, invalid_handle, empty_text };
+template <typename ContainsNul>
+inline PathFailure check_paths(const std::string &name, ContainsNul contains_nul) {
+  if (name == "file.copy" || name == "file.move")
+    return contains_nul(0) || contains_nul(1) ? PathFailure::error : PathFailure::none;
+  if (name == "file.read_text" || name == "file.read_bytes" || name == "file.write_text" ||
+      name == "file.write_bytes" || name == "file.append_text" || name == "file.delete" ||
+      name == "file.size" || name == "dir.create_all" || name == "environment.set_current_directory")
+    return contains_nul(0) ? PathFailure::error : PathFailure::none;
+  if (name == "file.exists" || name == "dir.exists")
+    return contains_nul(0) ? PathFailure::unavailable : PathFailure::none;
+  if (name == "file.handle_open" || name == "dir.open_listing")
+    return contains_nul(0) ? PathFailure::invalid_handle : PathFailure::none;
+  if (name == "path.absolute")
+    return contains_nul(0) ? PathFailure::empty_text : PathFailure::none;
+  return PathFailure::none;
+}
+
 // The native boundary is deliberately limited to concrete, representable
 // values. In particular environment.list's array of named structs is not a
 // scalar array and must not be reinterpreted as one.
@@ -79,9 +101,7 @@ inline std::optional<Contract> intrinsic(const std::string &name) {
     return Contract{{"i64"}, "i64", Output::result};
   if (name == "terminal.read_available")
     return Contract{{"i64"}, "text", Output::result};
-  // Hex only. random.bytes yields arbitrary bytes, which can include NUL, and
-  // native text is a NUL-terminated ABI, so that form stays interpreter-only.
-  if (name == "random.hex")
+  if (name == "random.hex" || name == "random.bytes")
     return Contract{{"i64"}, "text", Output::result};
   if (name == "file.handle_open") return Contract{{"text", "i32"}, "i64"};
   if (name == "file.handle_read" || name == "file.handle_write")

@@ -90,6 +90,7 @@ struct Event {
 struct Press { bool down = false, pressed = false, released = false; };
 
 bool read_file(const std::string &path, std::string &content, std::string &error) {
+  if (path.find('\0') != std::string::npos) { error = "asset path cannot contain NUL"; return false; }
   std::error_code code;
   const auto name = std::filesystem::u8path(path);
   const auto size = std::filesystem::is_regular_file(name, code) ? std::filesystem::file_size(name, code) : 0;
@@ -418,6 +419,7 @@ Result Context::open(const std::string &title, std::int64_t width, std::int64_t 
   if (state.platform) return failure("a program has one game window; close the first before opening another");
   if (width < 16 || height < 16 || width > 16384 || height > 16384) return failure("the canvas must be 16 to 16384 units on each side");
   if (title.empty() || title.size() > 1024) return failure("the window needs a title of at most 1024 bytes");
+  if (title.find('\0') != std::string::npos) return failure("window title cannot contain NUL");
   std::string error;
   auto platform = open_platform(title, int(width), int(height), error);
   if (!platform) return failure(error);

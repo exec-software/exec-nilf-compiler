@@ -411,17 +411,6 @@ static std::string compact_nil_type(std::string type) {
   return type;
 }
 
-// The symbol a text comparison must call on this target. Generated code
-// compares text by ordering bytes, which libc spells strcmp; a freestanding
-// object has no libc, so on that target the comparison reaches the native
-// runtime instead. This is the same division the concatenation helper already
-// makes for length and copy, and it is the whole reason an object emitted with
-// --freestanding could not compare text until now: it emitted a call to a
-// symbol its own import surface forbids.
-static const char *text_compare_symbol(bool freestanding) {
-  return freestanding ? "nyrt_str_compare" : "strcmp";
-}
-
 static std::string normalize_nil_type(std::string type) {
   type = compact_nil_type(std::move(type));
   std::transform(type.begin(), type.end(), type.begin(), [](unsigned char ch) {
@@ -1778,32 +1767,29 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                                   "nyrt_fail", *impl_->module);
   };
 
-  // Generate __ny_string_concat(i8* s1, i8* s2) -> i8*
-  //    (Helper for string concatenation)
-  //
-  // Built on first use, not on every module. The helper needs a length, a
-  // copy and an allocation, so emitting it unconditionally left those three
-  // undefined in the object of a program that never concatenates a string --
-  // which a freestanding or kernel target then has to satisfy with stubs it
-  // should never need.
-  //
-  // Which three it calls depends on the target. A hosted object calls strlen,
-  // memcpy and calloc. A freestanding one has no libc to call, so it goes
-  // through nyrt_str_length, nyrt_mem_copy and nyrt_alloc, which the
-  // freestanding runtime implements over a region its host installs. The
-  // shape of the emitted helper is otherwise identical, including the null
-  // check: an allocator with no region returns null exactly as a hosted one
-  // does under pressure, and the same failure path reports it.
+  auto text_length = [&](llvm::Value *value) {
+    auto *type = llvm::FunctionType::get(llvm::Type::getInt64Ty(ctx),
+                                         {llvm::PointerType::getUnqual(ctx)}, false);
+    auto runtime = impl_->module->getOrInsertFunction("nyrt_str_length", type);
+    return impl_->builder->CreateCall(runtime, {value});
+  };
+
+  // The hosted runtime owns both the bytes and the length of concatenated
+  // text. Only freestanding programs need a generated copy-and-allocate
+  // helper, using the same three region hooks as before.
   auto get_string_concat_function = [&]() -> llvm::Function * {
-    if (auto *existing = impl_->module->getFunction("__ny_string_concat"))
+    const bool freestanding = impl_->freestanding_entry;
+    const char *symbol = freestanding ? "__ny_string_concat" : "nyrt_text_concat";
+    if (auto *existing = impl_->module->getFunction(symbol))
       return existing;
-    llvm::FunctionType *concat_type = llvm::FunctionType::get(
-        llvm::PointerType::getUnqual(ctx),
-        {llvm::PointerType::getUnqual(ctx), llvm::PointerType::getUnqual(ctx)},
-        false);
+    auto *ptr = llvm::PointerType::getUnqual(ctx);
+    auto *concat_type = llvm::FunctionType::get(ptr, {ptr, ptr}, false);
+    if (!freestanding)
+      return llvm::Function::Create(concat_type, llvm::Function::ExternalLinkage,
+                                    symbol, *impl_->module);
     auto *concat_fn =
         llvm::Function::Create(concat_type, llvm::Function::InternalLinkage,
-                               "__ny_string_concat", *impl_->module);
+                               symbol, *impl_->module);
 
     auto *saved_ip = impl_->builder->GetInsertBlock();
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", concat_fn);
@@ -1812,40 +1798,15 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     auto *s1 = concat_fn->getArg(0);
     auto *s2 = concat_fn->getArg(1);
 
-    // Declare dependencies, under the names this target can resolve.
-    const bool freestanding = impl_->freestanding_entry;
-    const char *const length_name =
-        freestanding ? "nyrt_str_length" : "strlen";
-    const char *const copy_name = freestanding ? "nyrt_mem_copy" : "memcpy";
+    auto *word = llvm::Type::getInt64Ty(ctx);
+    auto memcpy_fn = impl_->module->getOrInsertFunction(
+        "nyrt_mem_copy", llvm::FunctionType::get(ptr, {ptr, ptr, word}, false));
+    auto *len1 = text_length(s1);
+    auto *len2 = text_length(s2);
 
-    auto *strlen_fn = impl_->module->getFunction(length_name);
-    if (!strlen_fn) {
-      auto *ft = llvm::FunctionType::get(
-          native_size_type, {llvm::PointerType::getUnqual(ctx)}, false);
-      strlen_fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
-                                         length_name, *impl_->module);
-    }
-
-    auto *memcpy_fn = impl_->module->getFunction(copy_name);
-    if (!memcpy_fn) {
-      // void* memcpy(void* dest, const void* src, size_t n)
-      auto *ft = llvm::FunctionType::get(llvm::PointerType::getUnqual(ctx),
-                                         {llvm::PointerType::getUnqual(ctx),
-                                          llvm::PointerType::getUnqual(ctx),
-                                          native_size_type},
-                                         false);
-      memcpy_fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
-                                         copy_name, *impl_->module);
-    }
-
-    // len1 = strlen(s1)
-    auto *len1 = impl_->builder->CreateCall(strlen_fn, {s1});
-    // len2 = strlen(s2)
-    auto *len2 = impl_->builder->CreateCall(strlen_fn, {s2});
-
-    // total = len1 + len2 + 1, rejecting size_t wrap before allocation.
+    // Reject wrap in the 64-bit length expected by the freestanding hooks.
     auto *sum = impl_->builder->CreateAdd(len1, len2);
-    auto *total = impl_->builder->CreateAdd(sum, native_size_constant(1));
+    auto *total = impl_->builder->CreateAdd(sum, llvm::ConstantInt::get(word, 1));
     auto *length_overflow =
         impl_->builder->CreateOr(impl_->builder->CreateICmpULT(sum, len1),
                                  impl_->builder->CreateICmpULT(total, sum));
@@ -1865,26 +1826,9 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
 
     impl_->builder->SetInsertPoint(length_success);
 
-    llvm::Value *new_str = nullptr;
-    if (impl_->memory_mode == MemoryMode::SAFE_GC || freestanding) {
-      auto *runtime_type =
-          llvm::FunctionType::get(llvm::PointerType::getUnqual(ctx),
-                                  {llvm::Type::getInt64Ty(ctx)}, false);
-      auto runtime =
-          impl_->module->getOrInsertFunction("nyrt_alloc", runtime_type);
-      auto *runtime_size = impl_->builder->CreateZExtOrTrunc(
-          total, llvm::Type::getInt64Ty(ctx), "ny.concat.size");
-      new_str = impl_->builder->CreateCall(runtime_type, runtime.getCallee(),
-                                           {runtime_size});
-    } else {
-      auto *calloc_type =
-          llvm::FunctionType::get(llvm::PointerType::getUnqual(ctx),
-                                  {native_size_type, native_size_type}, false);
-      auto calloc_fn =
-          impl_->module->getOrInsertFunction("calloc", calloc_type);
-      new_str = impl_->builder->CreateCall(calloc_type, calloc_fn.getCallee(),
-                                           {native_size_constant(1), total});
-    }
+    auto runtime = impl_->module->getOrInsertFunction(
+        "nyrt_alloc", llvm::FunctionType::get(ptr, {word}, false));
+    auto *new_str = impl_->builder->CreateCall(runtime, {total});
 
     auto *allocation_failure =
         llvm::BasicBlock::Create(ctx, "allocation.failure", concat_fn);
@@ -1913,7 +1857,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         llvm::Type::getInt8Ty(ctx), new_str, {len1});
 
     // memcpy(dest_offset, s2, len2)
-    impl_->builder->CreateCall(memcpy_fn, {dest_offset, s2, len2}); // Or strcpy
+    impl_->builder->CreateCall(memcpy_fn, {dest_offset, s2, len2});
 
     // Null terminate
     auto *null_pos = impl_->builder->CreateInBoundsGEP(
@@ -2445,7 +2389,13 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
   // 0. Process only string constants referenced by reachable code. Imported
   // dead functions must not make an otherwise valid native executable fail,
   // while a reachable missing/ambiguous reference remains a hard error.
+  // Enum tag spellings and literal identifiers occupy separate namespaces.
   impl_->string_constants_map.clear();
+  struct TextLiteral {
+    llvm::GlobalVariable *storage;
+    std::size_t counted_bytes;
+  };
+  std::unordered_map<std::string, TextLiteral> text_literals;
   std::unordered_set<std::string> referenced_string_constants;
   for (const auto &function : mod.functions) {
     if (reachable_functions.count(&function) == 0)
@@ -2465,7 +2415,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     const std::string &name = kv.first;
     if (referenced_string_constants.count(name) == 0)
       continue;
-    if (impl_->string_constants_map.count(name) != 0) {
+    if (text_literals.count(name) != 0) {
       std::cerr << "[NativeCodegen] reachable text constant reference '" << name
                 << "' is ambiguous\n";
       return false;
@@ -2474,18 +2424,21 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     // Constants are semantic bytes, not source spelling: the lexer and NIL
     // readers have already decoded escapes. Decoding again changes literal
     // backslashes ("\\\\n", for example) into different program data.
-    if (val.find('\0') != std::string::npos) {
+    const bool counted = val.find('\0') != std::string::npos;
+    if (counted && impl_->freestanding_entry) {
       std::cerr << "[NativeCodegen] text constant '" << name
-                << "' contains an embedded NUL byte; the native text ABI "
+                << "' contains an embedded NUL byte; the freestanding text ABI "
                    "requires NUL-free values\n";
       return false;
     }
     auto *val_ptr = impl_->builder->CreateGlobalString(val, name, 0,
                                                        impl_->module.get());
-    impl_->string_constants_map[name] = val_ptr;
+    // Counted storage has an observable base address in the runtime.
+    if (counted) val_ptr->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::None);
+    text_literals.emplace(name, TextLiteral{val_ptr, counted ? val.size() : 0});
   }
   for (const auto &reference : referenced_string_constants) {
-    if (impl_->string_constants_map.count(reference) == 0) {
+    if (text_literals.count(reference) == 0) {
       std::cerr << "[NativeCodegen] reachable text constant reference '"
                 << reference << "' is undefined\n";
       return false;
@@ -5190,13 +5143,24 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
       case Opcode::PUSH_CONST_STR:
         if (!minstr.args.empty()) {
           const std::string &arg = minstr.args[0];
-          auto it = impl_->string_constants_map.find(arg);
-          if (it == impl_->string_constants_map.end()) {
+          auto it = text_literals.find(arg);
+          if (it == text_literals.end()) {
             std::cerr << "[NativeCodegen] unknown string constant '" << arg
                       << "'\n";
             return false;
           }
-          impl_->pushValue(it->second, "text");
+          llvm::Value *value = it->second.storage;
+          if (it->second.counted_bytes) {
+            // Registration belongs to the active runtime context, including
+            // initializers and any worker that materializes this literal.
+            auto *ptr = llvm::PointerType::getUnqual(ctx);
+            auto *word = llvm::Type::getInt64Ty(ctx);
+            auto runtime = impl_->module->getOrInsertFunction("nyrt_text_literal",
+                llvm::FunctionType::get(ptr, {ptr, word}, false));
+            value = impl_->builder->CreateCall(runtime, {
+                value, llvm::ConstantInt::get(word, it->second.counted_bytes)});
+          }
+          impl_->pushValue(value, "text");
         }
         break;
 
@@ -5743,8 +5707,15 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                         << fn.name << "'\n";
               return false;
             }
-            auto *fmt = impl_->builder->CreateGlobalString("%s\n");
-            impl_->builder->CreateCall(printf_fn, {fmt, value});
+            if (impl_->freestanding_entry) {
+              auto *fmt = impl_->builder->CreateGlobalString("%s\n");
+              impl_->builder->CreateCall(printf_fn, {fmt, value});
+            } else {
+              auto *type = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx),
+                  {llvm::PointerType::getUnqual(ctx), llvm::Type::getInt32Ty(ctx)}, false);
+              auto write = impl_->module->getOrInsertFunction("nyrt_write_stdout", type);
+              impl_->builder->CreateCall(write, {value, impl_->builder->getInt32(1)});
+            }
           } else if (value->getType()->isIntegerTy()) {
             auto *integer = impl_->coerceToI64(value);
             auto *fmt = impl_->builder->CreateGlobalString("%lld\n");
@@ -7472,7 +7443,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                                      llvm::PointerType::getUnqual(ctx)},
                                     false);
         auto text_compare_fn = impl_->module->getOrInsertFunction(
-            text_compare_symbol(impl_->freestanding_entry), text_compare_type);
+            "nyrt_str_compare", text_compare_type);
 
         std::vector<llvm::Value *> text_compare_args = {actual_str, expected_str};
         auto res = impl_->builder->CreateCall(
@@ -7603,7 +7574,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         auto *text_compare_type = llvm::FunctionType::get(
             llvm::Type::getInt32Ty(ctx), {pointer_type, pointer_type}, false);
         auto text_compare_fn = impl_->module->getOrInsertFunction(
-            text_compare_symbol(impl_->freestanding_entry), text_compare_type);
+            "nyrt_str_compare", text_compare_type);
         llvm::Value *matching_tag =
             llvm::ConstantInt::getFalse(ctx);
         for (const auto &variant : allowed_variants) {
@@ -8197,8 +8168,8 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
         // Deliberately unverified: nothing here can check the host's
         // signature, so the type profile is kept narrow -- i64, f64 and text
         // parameters, those or no value returned -- and anything outside it is
-        // refused rather than guessed. `text` is a pointer to NUL-terminated
-        // bytes, which is already how a Ny string is represented natively.
+        // refused rather than guessed. The host expects C strings. Validate
+        // hosted text before the call so an embedded zero cannot truncate it.
         if (lib_name == "host") {
           const std::string encoded_count =
               minstr.args.size() >= 3 ? minstr.args[2] : std::string{};
@@ -8341,6 +8312,12 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             }
             if (!has_parameter_types)
               parameter_kinds[position] = actual;
+            if (actual == "text" && !impl_->freestanding_entry) {
+              auto *ptr = llvm::PointerType::getUnqual(ctx);
+              auto check = impl_->module->getOrInsertFunction("nyrt_text_c_str",
+                  llvm::FunctionType::get(ptr, {ptr}, false));
+              value = impl_->builder->CreateCall(check, {value});
+            }
             call_arguments[position] =
                 parameter_kinds[position] == "i64"
                     ? impl_->coerceToI64(value)
@@ -9021,18 +8998,14 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                       << fn.name << "'\n";
             return false;
           }
-          // Native text is NUL-free, so an unsigned-byte comparison matches
-          // the VM's lexicographic string order. Only its sign matters;
-          // neither pointer addresses nor a presumed -1/+1 result define it.
-          // The symbol differs by target: a freestanding object reaches the
-          // native runtime, because it has no libc and its import surface
-          // admits no libc name.
+          // Each runtime compares the complete text for its target. Only
+          // the sign matters, including when bytes differ after a zero.
           auto *text_compare_type = llvm::FunctionType::get(
               llvm::Type::getInt32Ty(ctx),
               {llvm::PointerType::getUnqual(ctx),
                llvm::PointerType::getUnqual(ctx)}, false);
           auto text_compare_fn = impl_->module->getOrInsertFunction(
-              text_compare_symbol(impl_->freestanding_entry), text_compare_type);
+              "nyrt_str_compare", text_compare_type);
           lhs = impl_->builder->CreateCall(
               text_compare_type, text_compare_fn.getCallee(), {lhs, rhs});
           rhs = llvm::ConstantInt::get(ctx, llvm::APInt(32, 0));
@@ -9545,19 +9518,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           return false;
         }
 
-        auto *strlen_fn = impl_->module->getFunction("strlen");
-        if (!strlen_fn) {
-          auto *ft = llvm::FunctionType::get(
-              native_size_type, {llvm::PointerType::getUnqual(ctx)}, false);
-          strlen_fn = llvm::Function::Create(
-              ft, llvm::Function::ExternalLinkage, "strlen", *impl_->module);
-        }
-
-        llvm::Value *len = impl_->builder->CreateCall(strlen_fn, {str_ptr});
-        if (len->getType() != llvm::Type::getInt64Ty(ctx))
-          len = impl_->builder->CreateZExtOrTrunc(
-              len, llvm::Type::getInt64Ty(ctx), "ny.strlen");
-        impl_->pushValue(len, "i64");
+        impl_->pushValue(text_length(str_ptr), "i64");
         break;
       }
 
@@ -10230,6 +10191,20 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   if (!impl_->module)
     return 1;
 
+  // C++ embedders can pass counted bytes that main's C argv cannot
+  // represent. Validate before ORC takes ownership of the module.
+  if (program_args.size() >=
+      static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    std::cerr << "[NativeCodegen] too many JIT program arguments\n";
+    return 1;
+  }
+  for (const auto &argument : program_args) {
+    if (argument.find('\0') != std::string::npos) {
+      std::cerr << "[NativeCodegen] JIT program argument cannot contain NUL\n";
+      return 1;
+    }
+  }
+
   // ORC is intentionally lazy: AOT compilation never needs to create a JIT
   // session or executable-memory manager. The independently created host
   // TargetMachine above supplies the module layout for both routes.
@@ -10376,6 +10351,9 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_fault_v1_report_uncaught", &nyrt_fault_v1_report_uncaught);
   expose_runtime_symbol("nyrt_fail", &nyrt_fail);
   expose_runtime_symbol("nyrt_panic", &nyrt_panic);
+  expose_runtime_symbol("nyrt_text_concat", &nyrt_text_concat);
+  expose_runtime_symbol("nyrt_text_literal", &nyrt_text_literal);
+  expose_runtime_symbol("nyrt_text_c_str", &nyrt_text_c_str);
   expose_runtime_symbol("nyrt_text_substr", &nyrt_text_substr);
   expose_runtime_symbol("nyrt_text_i64", &nyrt_text_i64);
   expose_runtime_symbol("nyrt_text_u64", &nyrt_text_u64);
@@ -10489,12 +10467,6 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   auto main_sym = impl_->jit->lookup("main");
   if (!main_sym) {
     std::cerr << "[NativeCodegen] 'main' not found in JIT" << std::endl;
-    return 1;
-  }
-
-  if (program_args.size() >=
-      static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-    std::cerr << "[NativeCodegen] too many JIT program arguments\n";
     return 1;
   }
 
