@@ -298,6 +298,7 @@ if(NIL_ENABLE_LLVM)
             NILCOMPILER_LLVM_LIBRARIES
             Core
             Support
+            Object
             native
             ${NIL_LLVM_CROSS_COMPONENTS}
             OrcJIT

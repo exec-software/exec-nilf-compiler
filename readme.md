@@ -26,6 +26,11 @@ hosted Ny programs. The same function is available to Matrix. It
 uses the steady clock in the VM, LLVM JIT and linked native programs.
 Link with the matching hosted runtime. For Unix timestamps use `now()`.
 
+The native backend can emit one freestanding function for x86-64 ELF or
+macOS Mach-O. [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
+describes the signature and dependency checks. [NIL-0237](docs/design/NIL-0237-darwin-freestanding-export.md)
+describes the Darwin target, C symbol prefix and verification commands.
+
 ## Component references
 
 - [NIL-0245 — Elide redundant integer conversions](docs/design/NIL-0245-integer-boundaries.md)
