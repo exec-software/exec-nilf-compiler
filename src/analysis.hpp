@@ -61,7 +61,19 @@ struct proof_source_unit {
   const std::string &path;
   bool original_spans;
 };
-struct analysis_session {
+struct source_dependencies {
+  // Digests describe the exact disk bytes consumed by the frontends, including
+  // textual preprocessor includes and binary library containers. They are
+  // separate from the bounded diagnostic/editor source snapshots.
+  std::map<std::string, std::string> dependencies;
+  bool dependencies_consistent = true;
+  void record_dependency(const std::string &path, const std::string &contents);
+  void record_dependency_digest(const std::string &path, const std::string &digest);
+  std::string dependency_fields_json(bool complete) const;
+  std::string binary_report(const std::string &entry) const;
+};
+
+struct analysis_session : source_dependencies {
   std::string primary_path, logical_path, language, stdin_source;
   bool source_stdin = false, workspace_stdin = false, semantic_checked = false, truncated = false;
   bool primary_reflection = false;
@@ -82,11 +94,6 @@ struct analysis_session {
   std::set<std::string> disabled_rules;
   std::size_t reflection_bytes = 0;
   std::map<std::string, std::string> sources;
-  // Digests describe the exact disk bytes consumed by analysis, including
-  // textual preprocessor includes and binary library containers. They are
-  // separate from the bounded diagnostic/editor source snapshots.
-  std::map<std::string, std::string> dependencies;
-  bool dependencies_consistent = true;
   std::optional<std::string> native_runtime, native_linker;
   // Ordered /LIBPATH roots for the deterministic Windows MSVC link route.
   // An empty list means native toolchain closure is not reported on Windows.
@@ -123,8 +130,6 @@ struct analysis_session {
   std::optional<std::string> read_workspace_source(const std::string &path);
   bool is_hive_source(const std::string &path) const;
   void record_workspace_source(const std::string &path, const std::string &source);
-  void record_dependency(const std::string &path, const std::string &contents);
-  void record_dependency_digest(const std::string &path, const std::string &digest);
 };
 // Compare ASCII suffixes without case-folding the source path.
 std::string source_extension(const std::string &path);

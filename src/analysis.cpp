@@ -171,16 +171,16 @@ bool analysis_session::workspace_source_exists(const std::string &path) const {
   }
 }
 
-void analysis_session::record_dependency(const std::string &path, const std::string &contents) {
+void source_dependencies::record_dependency(const std::string &path, const std::string &contents) {
   record_dependency_digest(path, nil::detail::content_digest(contents));
 }
 
-void analysis_session::record_dependency_digest(const std::string &path, const std::string &digest) {
+void source_dependencies::record_dependency_digest(const std::string &path, const std::string &digest) {
   if (path.empty() || path.rfind("nillib://", 0) == 0) return;
   const auto canonical = analysis_source_identity(path);
   const auto found = dependencies.find(canonical);
   if (found != dependencies.end()) {
-    // A source changed between two reads within one analysis. Do not certify
+    // A source changed between two reads within one compilation. Do not certify
     // that graph for an incremental cache even if checking happened to pass.
     if (found->second != digest) dependencies_consistent = false;
     return;
@@ -1087,13 +1087,9 @@ void analysis_session::capture_proofs(const proof_record &record,
   proof_snapshot = out.str();
 }
 
-std::string analysis_session::json(bool success) const {
+std::string source_dependencies::dependency_fields_json(bool complete) const {
   std::ostringstream out;
-  out << "{\"schema\":\"nil.analysis.v1\",\"source\":" << quoted(logical_path)
-      << ",\"language\":" << quoted(language) << ",\"success\":" << (success ? "true" : "false")
-      << ",\"dependenciesComplete\":"
-      << (success && dependencies_consistent && !source_stdin && !workspace_stdin &&
-          dependencies.count(primary_path) ? "true" : "false")
+  out << "\"dependenciesComplete\":" << (complete ? "true" : "false")
       << ",\"dependencies\":[";
   bool first_dependency = true;
   for (const auto &[path, digest] : dependencies) {
@@ -1101,7 +1097,26 @@ std::string analysis_session::json(bool success) const {
     first_dependency = false;
     out << "{\"path\":" << quoted(path) << ",\"digest\":" << quoted(digest) << '}';
   }
-  out << "],\"compilerFilesComplete\":" << (compiler_files_complete ? "true" : "false")
+  out << ']';
+  return out.str();
+}
+
+std::string source_dependencies::binary_report(const std::string &entry) const {
+  if (!dependencies_consistent || !dependencies.count(analysis_source_identity(entry)))
+    throw std::runtime_error("incomplete or inconsistent source dependencies");
+  auto report = "{\"schema\":\"nil.dependencies.v1\"," + dependency_fields_json(true) + "}";
+  if (report.size() > output_limit)
+    throw std::runtime_error("dependency report exceeds 8 MiB");
+  return report;
+}
+
+std::string analysis_session::json(bool success) const {
+  std::ostringstream out;
+  out << "{\"schema\":\"nil.analysis.v1\",\"source\":" << quoted(logical_path)
+      << ",\"language\":" << quoted(language) << ",\"success\":" << (success ? "true" : "false")
+      << ',' << dependency_fields_json(success && dependencies_consistent && !source_stdin &&
+                                       !workspace_stdin && dependencies.count(primary_path))
+      << ",\"compilerFilesComplete\":" << (compiler_files_complete ? "true" : "false")
       << ",\"compilerFiles\":[";
   bool first_compiler_file = true;
   for (const auto &path : compiler_files) {

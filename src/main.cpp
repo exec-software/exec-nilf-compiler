@@ -417,6 +417,7 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  --bundle-strict-bounds        Embed strict array bounds in a bundled app\n"
       << "  --emit-binary-nil              Emit binary rather than textual "
          "NIL\n"
+      << "  --dependency-report            Report disk inputs as JSON with checked, unbundled binary NIL\n"
       << "  --emit-library                 Emit a self-contained NIL library "
          "(v2, or v4 with classes)\n"
       << "  --native                       Compile through the optional LLVM "
@@ -834,6 +835,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   std::string output_path;
   std::vector<std::string> sdk_include_paths; // User-specified SDK paths
   bool emit_binary_nil = false;
+  bool dependency_report = false;
   bool emit_library = false;
   bool compile_tests = false;
   bool list_tests = false;
@@ -897,6 +899,8 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     } else if (a == "--emit-binary-nil" || a == "--emit-binary-mil") {
       // --emit-binary-mil is retained as a compatibility spelling.
       emit_binary_nil = true;
+    } else if (a == "--dependency-report") {
+      dependency_report = true;
     } else if (a == "--emit-library") {
       emit_library = true;
     } else if (a == "--test" || a == "--test-list") {
@@ -998,6 +1002,22 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         input_paths.pop_back();
       }
     }
+  }
+
+  // Share the input recorder only. An analysis session changes test
+  // handling and source limits and stops before code generation.
+  std::optional<ny::source_dependencies> binary_inputs;
+  ny::source_dependencies *inputs = analysis;
+  if (dependency_report) {
+    if (analysis || !emit_binary_nil || bundle_output || use_native || use_jit ||
+        emit_library || compile_tests || list_tests || skip_typecheck ||
+        input_paths.size() != 1 || output_path.empty()) {
+      std::cerr << "Error: --dependency-report requires one checked production source "
+                   "with --no-bundle --emit-binary-nil and an output path\n";
+      return 1;
+    }
+    g_verbosity_level = 0;
+    inputs = &binary_inputs.emplace();
   }
 
   if ((compile_tests || list_tests) && (skip_typecheck || emit_library || analysis)) {
@@ -1333,8 +1353,8 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         }
         try {
           std::string library_digest;
-          const auto metadata = ny::parseBinaryLibraryMetadata(library, analysis ? &library_digest : nullptr);
-          if (analysis) analysis->record_dependency_digest(library_key, library_digest);
+          const auto metadata = ny::parseBinaryLibraryMetadata(library, inputs ? &library_digest : nullptr);
+          if (inputs) inputs->record_dependency_digest(library_key, library_digest);
           const auto start = worklist.size();
           const auto root = "nillib://" + ny::canonical_std_namespace(metadata.module_name) + "/";
           for (const auto &source : metadata.sources) {
@@ -1433,8 +1453,8 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
 
     const bool hive_page = analysis ? analysis->is_hive_source(p) : is_hive_source(p);
+    if (inputs && embedded == embedded_sources.end()) inputs->record_dependency(p, src);
     if (analysis) {
-      if (embedded == embedded_sources.end()) analysis->record_dependency(p, src);
       if (hive_page) analysis->semantic_binary_dependencies = true;
       else ny::validate_analysis_utf8(src);
       if (units.size() >= 256) throw std::runtime_error("analysis exceeds 256 source units");
@@ -1454,9 +1474,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     const auto configure_preprocessing = [&](ny::preprocessor_options &preprocessing) {
       preprocessing.target = cfg_target.value_or(ny::compiler_target);
       preprocessing.cfg_features = features.cfg_features;
-      if (analysis) preprocessing.source_read = [analysis](const std::filesystem::path &path,
+      if (inputs) preprocessing.source_read = [inputs](const std::filesystem::path &path,
                                                           const std::string &source) {
-        analysis->record_dependency(path.string(), source);
+        inputs->record_dependency(path.string(), source);
       };
       if (analysis && (analysis->workspace_stdin || analysis->semantic_requested || analysis->completion_cursor || analysis->signature_cursor)) {
         preprocessing.resolve_source = [analysis](const std::filesystem::path &path)
@@ -1510,7 +1530,6 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
           const auto source = analysis->read_workspace_source(path);
           if (!source) return fail("cannot read inline hive source '" + relative + "'");
           bytes = *source;
-          analysis->record_dependency(path, bytes);
         } else {
           const auto source = ny::detail::read_regular_file_bounded(
               path, std::numeric_limits<int>::max());
@@ -1518,6 +1537,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
             return fail("cannot read inline hive source '" + relative + "': " + source.error);
           bytes.assign(source.bytes.begin(), source.bytes.end());
         }
+        if (inputs) inputs->record_dependency(path, bytes);
       }
       if (parsed_paths.count(path) || primary_paths.count(path))
         return fail("inline hive source also used as a standalone page: " + path);
@@ -2206,6 +2226,16 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
   }
 
+  std::string report;
+  if (binary_inputs) {
+    try {
+      report = binary_inputs->binary_report(input_paths.front());
+    } catch (const std::exception &error) {
+      std::cerr << "Error: --dependency-report: " << error.what() << '\n';
+      return 1;
+    }
+  }
+
   // Native AOT and bundled executables are assembled in a freshly reserved
   // directory beside their final destination. Keeping every intermediate
   // behind that private directory removes the predictable sibling-file race
@@ -2827,6 +2857,10 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
 #endif
   }
 
+  if (binary_inputs) {
+    std::cout << report << std::endl;
+    return std::cout ? 0 : 1;
+  }
   if (g_verbosity_level >= 1) {
     std::cout << "Compiled files to '" << reported_output_path.string()
               << "' in topological order:\n";
