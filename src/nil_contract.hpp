@@ -56,6 +56,14 @@ inline bool is_typed_global_storage_type(std::string_view type) {
          type == "i32" || type == "i64" || type == "f32" || type == "f64" || type == "anything";
 }
 
+// Scalar arrays are VM handles. Keep them separate from scalar/native
+// storage, and require an exact element type on both reads and writes.
+inline bool is_scalar_array_global_storage_type(std::string_view type) {
+  return type == "array<text>" || type == "array<bool>" || type == "array<u8>" ||
+         type == "array<i32>" || type == "array<i64>" ||
+         type == "array<f32>" || type == "array<f64>";
+}
+
 // The interpreter also accepts exact declared nominal aggregate identities.
 // This checks only the canonical spelling, never the existence or safety of a
 // schema. Consumers must separately resolve one exact record/class/enum schema

@@ -182,6 +182,9 @@ private:
   // surfaces much later as a method call with no receiver.
   std::unordered_map<std::string, std::string> declared_types_;
 
+  // Choice owners used by explicit payload construction.
+  std::unordered_map<std::string, std::string> declared_choices_;
+
   // Only actual module-level definitions participate. Implementations refer
   // to an existing type and test names are metadata, not new symbols.
   std::unordered_map<std::string, token> parsed_declarations_;
@@ -308,7 +311,7 @@ private:
   std::shared_ptr<ny::ast_stmt> parse_when_statement();
   std::shared_ptr<ny::ast_stmt> parse_repeat();
   std::shared_ptr<ny::ast_stmt> parse_consider_statement();
-  bool is_switch_start() const;
+  bool is_switch_start(size_t ahead = 0) const;
   std::vector<ny::ast_switch_arm> parse_switch_arms();
   std::shared_ptr<ny::ast_stmt> parse_switch_statement();
   ny::ast_expr_ptr parse_switch_expression();

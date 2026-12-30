@@ -282,6 +282,7 @@ parser::parser(const std::string &source, const parser_options &opts)
 // a later paragraph cannot change an earlier imported constructor's identity.
 void parser::prescan_declarations() {
   std::vector<std::string> bodies;
+  std::vector<std::string> statement_blocks;
   // A name at the end of a predicate or guard can touch 'begin paragraph'.
   // It is a reference, and must never set the spelling of a later function.
   bool in_proof_header = false;
@@ -306,6 +307,24 @@ void parser::prescan_declarations() {
       continue;
     }
     if (!bodies.empty()) continue;
+    // A scratch page has no enclosing 'begin paragraph'. Keep nested
+    // bindings out of the forward-name table so they cannot change the
+    // spelling of a later book global. An 'otherwise when' continues the
+    // same conditional, and 'when' also labels arms of 'consider'.
+    if (!statement_blocks.empty() && here.is(kw::end)) {
+      if (statement_blocks.back() == next.key) statement_blocks.pop_back();
+      ++i;
+      continue;
+    }
+    if (!statement_blocks.empty() || i == 0 || tokens_[i - 1].line != here.line ||
+        tokens_[i - 1].kind == token_kind::statement_end) {
+      if (here.is(kw::repeat) || here.is(kw::attempt) || here.is(kw::consider) ||
+          is_switch_start(i) ||
+          (here.is(kw::when) && (!i || !tokens_[i - 1].is(kw::otherwise)) &&
+           (statement_blocks.empty() || statement_blocks.back() != "consider")))
+        statement_blocks.push_back(here.key);
+    }
+    if (!statement_blocks.empty()) continue;
     if (here.is(kw::read) && next.is_name()) {
       auto alias = i + 2;
       while (alias + 1 < tokens_.size() &&
@@ -343,6 +362,9 @@ void parser::prescan_declarations() {
           (tokens_[tail + 1].is(kw::record) || tokens_[tail + 1].is(kw::choice) ||
            tokens_[tail + 1].is(kw::class_) || tokens_[tail + 1].is(kw::contract)))))
       declared_types_.emplace(here.key, here.lexeme);
+    if (tail + 1 < tokens_.size() && tokens_[tail].is(kw::begin) &&
+        tokens_[tail + 1].is(kw::choice))
+      declared_choices_.emplace(here.key, nil_symbol(here.lexeme));
   }
 }
 
@@ -860,12 +882,22 @@ std::optional<std::string> parser::parse_type() {
                            ? nil_path(written)
                            : nil_symbol(written);
     if (match(kw::of)) {
+      // In "Result of Option of number, text" the comma belongs to
+      // Result. Stop once a standard choice has all its type arguments.
+      // A local declaration can reuse a standard spelling with its own
+      // arity. Leave it and unrelated qualified types to the usual parser.
+      const bool local = declared_types_.count(start.key) != 0;
+      const bool option = name == "nil::std::core::Option" ||
+                          (!local && (name == "Option" || name == "option"));
+      const bool result = name == "nil::std::core::Result" ||
+                          (!local && (name == "Result" || name == "result"));
       std::vector<std::string> args;
       for (;;) {
         auto arg = parse_type();
         if (!arg) return std::nullopt;
         args.push_back(*arg);
         if (!check(matrix::token_kind::comma)) break;
+        if ((option && args.size() == 1) || (result && args.size() == 2)) break;
         // A parameter separator is not another generic type argument. This
         // lookahead also covers nested applications and mut/ref aliases.
         std::size_t next = 1;
@@ -1670,19 +1702,34 @@ std::shared_ptr<ny::ast_decl> parser::parse_declaration() {
   return named(paragraph, name_token);
 }
 
+// These keywords introduce executable statements in both a scratch page
+// and the interactive shell. Bindings are declarations on a page, but
+// local statements in a submission.
+static bool executable_keyword(kw word) {
+  switch (word) {
+  case kw::set: case kw::say: case kw::give: case kw::evaluate: case kw::append:
+  case kw::when: case kw::repeat: case kw::stop: case kw::continue_:
+  case kw::consider: case kw::allocate: case kw::release: case kw::attempt:
+  case kw::raise: case kw::own: case kw::borrow: case kw::move:
+  case kw::sleep: case kw::assembly:
+    return true;
+  default: return false;
+  }
+}
+
 std::shared_ptr<ny::ast_program> parser::parse_program() {
   auto program = std::make_shared<ny::ast_program>(1);
   program->filename = filename_;
 
   skip_terminators();
-  if (check(kw::book) || check(kw::library)) {
+  const auto &first = peek();
+  const bool has_header = check(kw::book) || check(kw::library);
+  if (has_header) {
     if (auto header = parse_book_or_library())
       program->declarations.push_back(header);
-  } else if (!at_end()) {
-    error(peek(), "a page must open with 'book <name>' or 'library <name>'",
-          "every page belongs to a book; see matrix/samples/01-hello.matrix");
   }
 
+  std::optional<std::size_t> scratch_scope;
   while (!at_end()) {
     skip_terminators();
     if (at_end()) break;
@@ -1713,10 +1760,35 @@ std::shared_ptr<ny::ast_program> parser::parse_program() {
       continue;
     }
     const size_t before = pos_;
-    if (auto decl = parse_declaration())
+    // Contextual spellings remain available as declaration names.
+    const bool assertion = exact_phrase_word(peek(), "expect") &&
+        !submission_declaration_start() && !peek(1).is(kw::of) &&
+        !peek(1).is(kw::requires_) && !peek(1).is(kw::giving);
+    if (executable_keyword(peek().word) || is_switch_start() || assertion) {
+      // Reopen the same lexical scope for ownership and allocation bindings
+      // without exposing those local spellings inside named paragraphs.
+      if (scratch_scope) active_scopes_.push_back(*scratch_scope);
+      else {
+        enter_name_scope();
+        scratch_scope = active_scopes_.back();
+      }
+      const int line = peek().line;
+      if (auto statement = parse_statement()) {
+        auto item = std::make_shared<ny::ast_function_decl>("");
+        item->scratch_statement = true;
+        item->body = std::move(statement);
+        item->line = line;
+        item->source_file = filename_;
+        program->declarations.push_back(std::move(item));
+      }
+      leave_name_scope();
+    } else if (auto decl = parse_declaration())
       program->declarations.push_back(decl);
     if (pos_ == before) advance(); // guarantee progress
   }
+  if (!has_header && !scratch_scope && first.kind != token_kind::end_of_file)
+    error(first, "a page must open with 'book <name>' or 'library <name>'",
+          "only scratch pages with executable statements may omit the header");
 
   // Intrinsic declarations synthesised for 'now in milliseconds' and
   // 'sleep for ...' are appended once, after the page's own declarations.
@@ -1774,16 +1846,8 @@ bool parser::submission_statement_start() {
     pos_ = saved;
     return !value_position;
   }
-  switch (peek().word) {
-  case kw::value: case kw::variable: case kw::constant: case kw::set:
-  case kw::say: case kw::give: case kw::evaluate: case kw::append:
-  case kw::when: case kw::repeat: case kw::stop: case kw::continue_:
-  case kw::consider: case kw::allocate: case kw::release: case kw::attempt:
-  case kw::raise: case kw::own: case kw::borrow: case kw::move:
-  case kw::sleep: case kw::assembly:
-    return true;
-  default: return false;
-  }
+  return check(kw::value) || check(kw::variable) || check(kw::constant) ||
+         executable_keyword(peek().word);
 }
 
 submission_parse_result parser::parse_submission() {
@@ -2773,6 +2837,7 @@ std::shared_ptr<ny::ast_stmt> parser::parse_repeat() {
     std::vector<ny::ast_expr_ptr> range_args{start, stop};
     auto range = std::make_shared<ny::ast_call_expr>(
         range_callee, std::move(range_args), std::vector<std::string>{}, line);
+    range->matrix_counted_range = true;
     std::vector<ny::ast_param> loop_vars{
         ny::ast_param(var, std::nullopt, false, var_line, std::nullopt)};
     loop_vars.front().name_span = name_span(var_token);
@@ -3664,6 +3729,20 @@ ny::ast_expr_ptr parser::parse_primary() {
       return named(std::make_shared<ny::ast_identifier_expr>(nil_path(name), line),
                    previous());
     }
+    if (probe == pos_ + 3 && probe < tokens_.size() &&
+        tokens_[probe].is(kw::holding)) {
+      // The owner in 'Choice.Variant holding value' names a choice. A
+      // spelling recorded for a value binding elsewhere on this page must
+      // not replace the spelling of an imported choice such as Result.
+      const auto &owner = advance();
+      const auto declared = declared_choices_.find(owner.key);
+      return named(std::make_shared<ny::ast_identifier_expr>(
+                       declared == declared_choices_.end()
+                           ? nil_symbol(owner.lexeme)
+                           : declared->second,
+                       line),
+                   owner);
+    }
     return named(std::make_shared<ny::ast_identifier_expr>(
                      resolve_name(advance().lexeme), line), start);
   }
@@ -4080,6 +4159,7 @@ ny::ast_pattern parser::parse_pattern() {
     ny::ast_pattern bound;
     if (peek().is_name()) {
       bound.kind = ny::ast_pattern_kind::variable_pattern;
+      bound.explicit_binding = true;
       const auto binder = advance();
       bound.name = nil_symbol(binder.lexeme);
       declare_local(binder);
@@ -4097,13 +4177,14 @@ ny::ast_pattern parser::parse_pattern() {
   return pattern;
 }
 
-bool parser::is_switch_start() const {
-  if (!exact_phrase_word(peek(), "switch") || peek(1).line != peek().line)
+bool parser::is_switch_start(size_t ahead) const {
+  const auto &start = peek(ahead);
+  const auto &next = peek(ahead + 1);
+  if (!exact_phrase_word(start, "switch") || next.line != start.line)
     return false;
   // Keep ordinary references and calls such as `switch with input being 1`
   // available. Only an expression beginning immediately after the contextual
   // word introduces a switch; neither spelling becomes a reserved name.
-  const auto &next = peek(1);
   switch (next.kind) {
   case matrix::token_kind::identifier:
   case matrix::token_kind::number_literal:

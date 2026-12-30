@@ -168,10 +168,12 @@ class definite_assignment_checker {
   void declaration(ast_decl *decl, bool in_body = false) {
     if (!decl) return;
     switch (decl->kind) {
-    case ast_node_kind::variable_decl_node:
-      if (in_body) local(static_cast<ast_variable_decl &>(*decl));
-      else expr(static_cast<ast_variable_decl &>(*decl).initializer.get());
+    case ast_node_kind::variable_decl_node: {
+      auto &var = static_cast<ast_variable_decl &>(*decl);
+      if (!in_body) expr(var.initializer.get());
+      else if (!var.scratch_initializer) local(var);
       break;
+    }
     case ast_node_kind::function_decl_node: {
       auto &value = static_cast<ast_function_decl &>(*decl);
       isolated(value.body.get(), value.params, value.source_file);

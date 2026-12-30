@@ -1,8 +1,17 @@
 # NIL Compiler
 
-Compile Ny and Matrix programs into NIL bytecode and native code.
+Compile Ny, Matrix and Hivemind programs into NIL bytecode and native code.
 
 The shared compiler core, virtual machine, hosted runtime and language front ends are built together. LLVM enables the native backend.
+
+The compiler source package includes the [Unicode data notice](third_party/unicode/LICENSE)
+for its generated text tables and the [QR Code generator license](third_party/qrcodegen/LICENSE)
+for builds that link the optional QR encoder.
+
+Use an explicit `main` to organize an application. To try one idea, save
+`println(40 + 2)` in `answer.ny` or `say 40 plus 2` in `answer.matrix`.
+Compile the file normally. Top-level statements in one executable input
+form a [scratchpad](docs/design/NIL-0240-scratchpad-entries.md).
 
 Use `nilcompiler --matrix-shell` for an interactive Matrix session.
 The compiler can also check or evaluate one bounded submission from a
@@ -12,12 +21,23 @@ file or standard input.
 printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 ```
 
+Use `nil.std.datetime.monotonic_milliseconds()` for elapsed time in
+hosted Ny programs. The same function is available to Matrix. It
+uses the steady clock in the VM, LLVM JIT and linked native programs.
+Link with the matching hosted runtime. For Unix timestamps use `now()`.
+
 The native backend can emit one freestanding function for x86-64 ELF or
 macOS Mach-O. [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
 describes the signature and dependency checks. [NIL-0237](docs/design/NIL-0237-darwin-freestanding-export.md)
 describes the Darwin target, C symbol prefix and verification commands.
 
 ## Component references
+
+- [NIL-0245 — Elide redundant integer conversions](docs/design/NIL-0245-integer-boundaries.md)
+
+- [NIL-0240 — Scratchpad entries](docs/design/NIL-0240-scratchpad-entries.md)
+
+- [NIL-0239 — Hosted monotonic time](docs/design/NIL-0239-native-monotonic-clock.md)
 
 - [Hosted Matrix submissions and sessions](docs/design/NIL-0206-matrix-sessions.md)
 
@@ -31,6 +51,7 @@ describes the Darwin target, C symbol prefix and verification commands.
 - [NIL-0036: A multi-payload variant binds a tuple that cannot be read](docs/design/NIL-0036-multi-payload-variant-patterns.md)
 - [NIL-0093: executable context is artifact self-description](docs/design/NIL-0093-executable-context.md)
 - [NIL-0196 — Portable assertion paths in compiled libraries](docs/design/NIL-0196-library-assertion-paths.md)
+- [NIL-0220 — Preserve typed values across desktop runtime calls](docs/design/NIL-0220-desktop-runtime.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package

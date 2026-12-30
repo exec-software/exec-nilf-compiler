@@ -5,6 +5,7 @@
  */
 #include "../../common/standard_streams.hpp"
 #include "../../common/native_executable_path.hpp"
+#include "../../common/native_yaml_link.hpp"
 #include "../../common/windows_utf8_manifest.hpp"
 #include "../../common/windows_private_storage.hpp"
 #include "../../common/atomic_file_replace.hpp"
@@ -703,6 +704,39 @@ static bool is_matrix_source(const std::string &path) {
 
 static bool is_hive_source(const std::string &path) {
   return ny::source_extension(path) == ".hvb";
+}
+
+// A scratchpad is an ordinary checked entry function. Preserve module globals
+// for helpers, but never hoist a later initializer across executable code.
+static void lower_scratchpad(ny::ast_program &page, int line) {
+  auto body = std::make_shared<ny::ast_block_stmt>(line);
+  auto &declarations = page.declarations;
+  std::vector<ny::ast_decl_ptr> kept;
+  for (const auto &decl : declarations) {
+    if (const auto fn = std::dynamic_pointer_cast<ny::ast_function_decl>(decl);
+        fn && fn->scratch_statement) {
+      body->statements.push_back(fn->body);
+      continue;
+    }
+    if (!body->statements.empty()) {
+      if (const auto var = std::dynamic_pointer_cast<ny::ast_variable_decl>(decl);
+          var && var->initializer) {
+        var->scratch_initializer = true;
+        body->statements.push_back(std::make_shared<ny::ast_decl_stmt>(var, var->line));
+      }
+    }
+    kept.push_back(decl);
+  }
+  const auto last = body->statements.back()->line;
+  if (ny::statement_can_fall_through(body.get()))
+    body->statements.push_back(std::make_shared<ny::ast_return_stmt>(
+        ny::make_number_literal("0", last), last));
+  auto entry = std::make_shared<ny::ast_function_decl>(
+      "main", std::vector<ny::ast_param>{}, "i32", body);
+  entry->line = line;
+  entry->source_file = page.filename;
+  kept.push_back(std::move(entry));
+  declarations = std::move(kept);
 }
 
 static int convert_nildata(const std::string &operation, const std::string &path) {
@@ -1610,6 +1644,45 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   if (import_resolution_failed)
     return 1;
 
+  // Decide once across all inputs, independently of dependency traversal
+  // order. A loose statement must never become an import-time side effect.
+  unit *scratch = nullptr;
+  int scratch_line = 0;
+  bool has_main = false;
+  const auto entry_error = [&](const unit &source, int line, const std::string &message) {
+    if (analysis) analysis->add("NIL0005", "error", message, source.path, line);
+    std::cerr << source.path << ":" << line << ": error NIL0005: " << message << "\n";
+    return 1;
+  };
+  for (auto &source : units) {
+    for (const auto &decl : source.program->declarations) {
+      if (!decl) continue;
+      if (scratch == &source && decl->kind == ny::ast_node_kind::module_decl_node)
+        return entry_error(source, decl->line, "Declare the module before scratchpad statements");
+      const auto fn = std::dynamic_pointer_cast<ny::ast_function_decl>(decl);
+      if (!fn) continue;
+      if (!fn->scratch_statement) {
+        if (fn->name == "main") has_main = true;
+        continue;
+      }
+      if (!source.primary && !(analysis && analysis->primary_path == source.path))
+        return entry_error(source, fn->line, "Imported pages cannot contain scratchpad statements");
+      if (emit_library)
+        return entry_error(source, fn->line, "A library cannot contain scratchpad statements");
+      if (scratch && scratch != &source)
+        return entry_error(source, fn->line, "Only one input page may contain scratchpad statements");
+      if (!scratch) {
+        scratch = &source;
+        scratch_line = fn->line;
+      }
+    }
+  }
+  if (scratch && has_main)
+    return entry_error(*scratch, scratch_line,
+        "Only declarations and imports can accompany an explicit 'main'. "
+        "Move scratchpad statements into 'main' or remove the entry function");
+  if (scratch) lower_scratchpad(*scratch->program, scratch_line);
+
   // ... (existing module resolution and topological sort)
   // Build module name set and map
   std::unordered_map<std::string, size_t> module_to_index;
@@ -1934,8 +2007,15 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     analysis->compiler_files_complete = false;
 #endif
 #if defined(NY_HAS_LLVM)
-    if (const auto runtime = find_native_runtime_archive(argv[0]))
+    if (const auto runtime = find_native_runtime_archive(argv[0])) {
       analysis->native_runtime = runtime->string();
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+      if (const auto yaml = nil::detail::find_native_yaml_library(*runtime))
+        analysis->compiler_files.insert(yaml->u8string());
+      else
+        analysis->compiler_files_complete = false;
+#endif
+    }
 #if defined(_WIN32)
     // Only report the deterministic, complete primary toolchain. An
     // undiscoverable or fallback driver is intentionally not cacheable.
@@ -2539,6 +2619,24 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         bool linked = false;
         int link_ret = 0;
         std::string cmd;
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+        const auto native_yaml =
+            nil::detail::find_native_yaml_library(*native_runtime);
+        if (!native_yaml) {
+          std::cerr << "[Native] The configured YAML link library was not found "
+                       "at its original location or beside the NIL runtime "
+                       "archive.\n";
+          return 1;
+        }
+        std::error_code yaml_output_error;
+        if (std::filesystem::equivalent(*native_yaml, exe_path,
+                                        yaml_output_error) &&
+            !yaml_output_error) {
+          std::cerr << "[Native] Refusing to replace the YAML link library with "
+                       "the linked output.\n";
+          return 1;
+        }
+#endif
 
 #ifdef _WIN32
         // Objects produced by the LLVM backend carry none of the
@@ -2589,6 +2687,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
               "/MANIFEST:EMBED", manifest_argument};
           arguments.insert(arguments.end(), windows_crt_libraries.begin(),
                            windows_crt_libraries.end());
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+          arguments.push_back(native_yaml->u8string());
+#endif
           arguments.insert(arguments.end(), link_libraries.begin(),
                            link_libraries.end());
           return arguments;
@@ -2623,6 +2724,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
                 obj_path.u8string(), native_runtime->u8string(), "ws2_32.lib",
                 "user32.lib", "gdi32.lib", "advapi32.lib",
                 "-Xlinker", "/MANIFEST:EMBED", "-Xlinker", manifest_argument};
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+            arguments.push_back(native_yaml->u8string());
+#endif
             arguments.insert(arguments.end(), link_libraries.begin(),
                              link_libraries.end());
             ny::diag_success("[LLVM] Trying clang linker...");
@@ -2665,6 +2769,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         cmd += "-o " + quote_posix_shell_argument(link_output_path_text) + " " +
                quote_posix_shell_argument(obj_path_text) + " " +
                quote_posix_shell_argument(native_runtime->string());
+#if defined(NIL_NATIVE_YAML_LIBRARY)
+        cmd += " " + quote_posix_shell_argument(native_yaml->string());
+#endif
 #if defined(__linux__)
         cmd += " -ldl";
 #endif

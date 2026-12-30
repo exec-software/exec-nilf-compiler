@@ -2619,7 +2619,7 @@ void type_checker::bind_pattern_to_type(ast_pattern &pattern,
     // treat it as a unit-variant match rather than a variable binding.
     // Without this guard, `none ->` in a match arm would shadow the global
     // `none` enum variant with a local variable typed as the matched value.
-    {
+    if (!pattern.explicit_binding) {
       const symbol *existing = symbols_.lookup(pattern.name);
       if (existing && existing->type_name.has_value()) {
         const symbol *enum_type_sym = symbols_.lookup(*existing->type_name);
@@ -4469,6 +4469,11 @@ void type_checker::visit(ast_println_stmt &s) {
 }
 
 void type_checker::visit(ast_decl_stmt &s) {
+  // The original module declaration owns type inference, mutability and
+  // semantic provenance. The scratch entry only schedules its store.
+  if (s.declaration && s.declaration->kind == ast_node_kind::variable_decl_node &&
+      static_cast<const ast_variable_decl &>(*s.declaration).scratch_initializer)
+    return;
   if (s.declaration) check_test_target(*s.declaration);
   if (s.declaration) {
     s.declaration->accept(*this);
@@ -5173,7 +5178,8 @@ void type_checker::visit(ast_for_in_stmt &s) {
         call.callee->kind == ast_node_kind::identifier_expr_node) {
       const auto &callee_id =
           static_cast<const ast_identifier_expr &>(*call.callee);
-      if (callee_id.name == "range" && !symbols_.lookup_non_global("range")) {
+      if (call.matrix_counted_range ||
+          (callee_id.name == "range" && !symbols_.lookup_non_global("range"))) {
         // range produces integer indices; choose i32 for now
         elem_type_name = std::optional<std::string>("i32");
       } else if (callee_id.name == "zip" && !symbols_.lookup_non_global("zip")) {
@@ -5467,9 +5473,9 @@ void type_checker::visit(ast_continue_stmt &s) {
 }
 
 // Conservative structural proof: inner loops and statement switches can reach
-// their successor; direct transfers leave this case. This intentionally does
+// their successor; direct transfers leave this block. This intentionally does
 // not infer termination from conditions or assume a loop executes at least once.
-static bool switch_body_can_fall_through(const ast_stmt *statement) {
+bool statement_can_fall_through(const ast_stmt *statement) {
   if (!statement) return true;
   switch (statement->kind) {
   case ast_node_kind::break_stmt_node:
@@ -5479,17 +5485,17 @@ static bool switch_body_can_fall_through(const ast_stmt *statement) {
     return false;
   case ast_node_kind::block_stmt_node:
     for (const auto &item : static_cast<const ast_block_stmt &>(*statement).statements)
-      if (!switch_body_can_fall_through(item.get())) return false;
+      if (!statement_can_fall_through(item.get())) return false;
     return true;
   case ast_node_kind::if_stmt_node: {
     const auto &value = static_cast<const ast_if_stmt &>(*statement);
-    return switch_body_can_fall_through(value.then_branch.get()) ||
-           switch_body_can_fall_through(value.else_branch.get());
+    return statement_can_fall_through(value.then_branch.get()) ||
+           statement_can_fall_through(value.else_branch.get());
   }
   case ast_node_kind::match_stmt_node: {
     const auto &match = static_cast<const ast_match_stmt &>(*statement);
     for (const auto &arm : match.arms) {
-      if (switch_body_can_fall_through(arm.body.get())) return true;
+      if (statement_can_fall_through(arm.body.get())) return true;
       if (!arm.guard && (arm.pattern.kind == ast_pattern_kind::wildcard_pattern ||
                          arm.pattern.kind == ast_pattern_kind::variable_pattern))
         return false;
@@ -5498,10 +5504,10 @@ static bool switch_body_can_fall_through(const ast_stmt *statement) {
   }
   case ast_node_kind::attempt_stmt_node: {
     const auto &value = static_cast<const ast_attempt_stmt &>(*statement);
-    if (!switch_body_can_fall_through(value.recover.get())) return false;
-    if (switch_body_can_fall_through(value.body.get())) return true;
+    if (!statement_can_fall_through(value.recover.get())) return false;
+    if (statement_can_fall_through(value.body.get())) return true;
     for (const auto &handler : value.handlers)
-      if (handler && switch_body_can_fall_through(handler->body.get())) return true;
+      if (handler && statement_can_fall_through(handler->body.get())) return true;
     return false;
   }
   default: return true;
@@ -5636,7 +5642,7 @@ std::optional<type_info> type_checker::check_switch(ast_node &node,
   if (value_switch) {
     bool suffix_exits = false;
     for (auto arm = arms.rbegin(); arm != arms.rend(); ++arm) {
-      suffix_exits = !switch_body_can_fall_through(arm->body.get()) || suffix_exits;
+      suffix_exits = !statement_can_fall_through(arm->body.get()) || suffix_exits;
       if (!suffix_exits)
         add_error(arm->line, "Switch expression case can reach the end without producing a value");
     }
@@ -5999,6 +6005,18 @@ static callable_parameter_contract callable_parameters(
 
 void type_checker::visit(ast_call_expr &e) {
   e.checked_preconditions = false;
+  if (e.matrix_counted_range) {
+    // The parser supplies the counted repeat's bounds. The generated range
+    // has no source-level callee that can resolve to a lexical binding.
+    for (auto &argument : e.args) {
+      if (argument)
+        argument->accept(*this);
+    }
+    last_expr_type_ = resolve_type("range");
+    e.inferred_type = last_expr_type_->name;
+    return;
+  }
+
   // Dotted namespace syntax is the same static call as `module::function`.
   // Normalize only a proven namespace receiver, before any argument or method
   // checking; lexical object receivers retain their ordinary member path.
@@ -8663,6 +8681,25 @@ void type_checker::visit(ast_char_literal &e) {
   e.inferred_type = last_expr_type_->name;
 }
 
+// Use an already checked sibling arm as context for an empty array or
+// an unspecialized enum constructor. Compatibility is checked first. A
+// concrete layout must never change just because another arm came later.
+bool type_checker::refines_join_type(const type_info &current,
+                                     const type_info &candidate) {
+  if (current.name == candidate.name || candidate.name.find('<') == std::string::npos)
+    return false;
+  const auto next = parse_generic_type_string(candidate.name);
+  if (next.type_args.empty()) return false;
+  if (current.name == "array<any>")
+    return next.base_name == "array" && next.type_args.size() == 1 &&
+           next.type_args[0] != "any";
+  if (current.name != "any" && current.name != next.base_name)
+    return false;
+  const auto *owner = resolve_pattern_type_symbol(next.base_name);
+  return owner && owner->defining_node &&
+         owner->defining_node->kind == ast_node_kind::enum_decl_node;
+}
+
 void type_checker::visit(ast_match_expr &e) {
   const auto tuple_errors_before = diagnostics_.size();
   // 1. Evaluate target expression
@@ -8861,6 +8898,8 @@ void type_checker::visit(ast_match_expr &e) {
           add_error(e.line, "Match case types must be consistent. Expected '" +
                                 common_result_type->name + "', found '" +
                                 body_type.name + "'");
+        } else if (refines_join_type(*common_result_type, body_type)) {
+          common_result_type = body_type;
         }
       }
     }
@@ -9846,7 +9885,7 @@ void type_checker::visit(ast_trait_decl &p) {
     if (!method_names.insert(method->name).second)
       add_error(method->line, "Duplicate trait method '" + method->name + "'");
     if (method->body && method->return_type.value_or("void") != "void" &&
-        switch_body_can_fall_through(method->body.get()))
+        statement_can_fall_through(method->body.get()))
       add_error(method->line, "Default trait method '" + method->name +
                 "' can reach the end without returning a value");
     symbols_.enter_scope();
@@ -11028,7 +11067,7 @@ void type_checker::visit(ast_if_expr &e) {
                           then_type->name + "' vs '" + else_type->name + "'");
     last_expr_type_ = type_unknown;
   } else {
-    last_expr_type_ = then_type;
+    last_expr_type_ = refines_join_type(*then_type, *else_type) ? else_type : then_type;
   }
 
   if (last_expr_type_)

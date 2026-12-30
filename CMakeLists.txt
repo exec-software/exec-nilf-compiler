@@ -12,7 +12,12 @@ find_package(Threads REQUIRED)
 
 option(NIL_ENABLE_LLVM "Enable the optional LLVM native backend" ON)
 option(NIL_ENABLE_OPENSSL_TLS "Enable interpreter TLS on Linux using OpenSSL 3" OFF)
+option(NIL_ENABLE_ICU_IDNA "Enable interpreter UTS #46 domain conversion using ICU" OFF)
+option(NIL_ENABLE_DESKTOP_INHIBIT "Enable desktop session sleep inhibitor leases on Linux using GIO" OFF)
 option(NIL_ENABLE_LIBSECRET_KEYRING "Enable interpreter desktop keyring on Linux using libsecret" OFF)
+option(NIL_ENABLE_LIBYAML "Enable NILData YAML decoding using libyaml" OFF)
+option(NIL_ENABLE_QR_PNG "Enable interpreter QR PNG encoding using static qrcodegen" OFF)
+option(NIL_ENABLE_ZLIB "Enable bounded zlib streams in the interpreter when zlib is installed" ON)
 set(
     NIL_NATIVE_LINKER_DRIVER
     "${CMAKE_CXX_COMPILER}"
@@ -45,7 +50,11 @@ set(NILCOMPILER_CORE_SOURCES
     src/codegen.cpp
     src/vm.cpp
     src/live_program.cpp
+    src/net_idna.cpp
+    src/process_support.cpp
     src/keyring_support.cpp
+    src/desktop_inhibit.cpp
+    src/qr_png.cpp
     src/preprocessor.cpp
     src/type_checker.cpp
     src/trait_members.cpp
@@ -88,6 +97,10 @@ add_library(nilruntime_objects OBJECT
     src/memory_profile.cpp
     src/owned_runtime.cpp
     src/secure_file_io.cpp
+    src/secure_workspace_mutation.cpp
+    src/secure_workspace_remove.cpp
+    src/rooted_file_stage.cpp
+    src/rooted_text_search.cpp
     src/database_runtime.cpp
     src/webview_runtime.cpp
     src/display_runtime.cpp
@@ -128,6 +141,17 @@ foreach(nil_runtime_target IN ITEMS nilruntime nilruntime_shared)
         OUTPUT_NAME nil
     )
 endforeach()
+
+if(NIL_ENABLE_LIBYAML)
+    find_path(NIL_LIBYAML_INCLUDE_DIR NAMES yaml.h REQUIRED)
+    find_library(NIL_LIBYAML_LIBRARY NAMES yaml REQUIRED)
+    target_compile_definitions(nilruntime_objects PRIVATE NIL_ENABLE_LIBYAML=1)
+    target_sources(nilruntime_objects PRIVATE src/nildata_yaml.cpp)
+    target_include_directories(nilruntime_objects PRIVATE "${NIL_LIBYAML_INCLUDE_DIR}")
+    foreach(nil_runtime_target IN ITEMS nilruntime nilruntime_shared)
+        target_link_libraries(${nil_runtime_target} PUBLIC "${NIL_LIBYAML_LIBRARY}")
+    endforeach()
+endif()
 # Keep nil.lib available for static linking on Windows. The DLL import library
 # needs a distinct name because both runtime forms share the library directory.
 set_target_properties(nilruntime_shared PROPERTIES
@@ -142,6 +166,25 @@ target_compile_features(nilcompiler_core PUBLIC cxx_std_17)
 set_target_properties(nilcompiler_core PROPERTIES CXX_EXTENSIONS OFF)
 target_link_libraries(nilcompiler_core PUBLIC nilruntime)
 
+if(NIL_ENABLE_QR_PNG)
+    find_path(NIL_QRCODEGEN_INCLUDE_DIR NAMES qrcodegen.h PATH_SUFFIXES qrcodegen REQUIRED)
+    find_library(NIL_QRCODEGEN_STATIC_LIBRARY NAMES libqrcodegen.a REQUIRED)
+    if(NOT NIL_QRCODEGEN_STATIC_LIBRARY MATCHES "[.]a$")
+        message(FATAL_ERROR "QR PNG encoding requires the static qrcodegen library")
+    endif()
+    target_include_directories(nilcompiler_core PRIVATE "${NIL_QRCODEGEN_INCLUDE_DIR}")
+    target_compile_definitions(nilcompiler_core PRIVATE NIL_ENABLE_QR_PNG)
+    target_link_libraries(nilcompiler_core PRIVATE "${NIL_QRCODEGEN_STATIC_LIBRARY}")
+endif()
+
+if(NIL_ENABLE_ZLIB)
+    find_package(ZLIB QUIET)
+    if(ZLIB_FOUND)
+        target_compile_definitions(nilcompiler_core PRIVATE NIL_ENABLE_ZLIB)
+        target_link_libraries(nilcompiler_core PRIVATE ZLIB::ZLIB)
+    endif()
+endif()
+
 if(NIL_ENABLE_OPENSSL_TLS)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "NIL_ENABLE_OPENSSL_TLS is currently supported on Linux")
@@ -150,6 +193,22 @@ if(NIL_ENABLE_OPENSSL_TLS)
     target_sources(nilcompiler_core PRIVATE src/net_tls.cpp)
     target_compile_definitions(nilcompiler_core PRIVATE NIL_ENABLE_OPENSSL_TLS)
     target_link_libraries(nilcompiler_core PRIVATE OpenSSL::SSL)
+endif()
+
+if(NIL_ENABLE_ICU_IDNA)
+    find_package(ICU 60 REQUIRED COMPONENTS uc)
+    set_property(SOURCE src/net_idna.cpp APPEND PROPERTY COMPILE_DEFINITIONS NIL_ENABLE_ICU_IDNA)
+    target_link_libraries(nilcompiler_core PRIVATE ICU::uc)
+endif()
+
+if(NIL_ENABLE_DESKTOP_INHIBIT)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "NIL_ENABLE_DESKTOP_INHIBIT is currently supported on Linux")
+    endif()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(NIL_DESKTOP_GIO REQUIRED IMPORTED_TARGET gio-2.0>=2.44)
+    target_compile_definitions(nilcompiler_core PRIVATE NIL_ENABLE_DESKTOP_INHIBIT)
+    target_link_libraries(nilcompiler_core PRIVATE PkgConfig::NIL_DESKTOP_GIO)
 endif()
 
 if(NIL_ENABLE_LIBSECRET_KEYRING)
@@ -307,6 +366,37 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/library_assertion_paths.py"
             --compiler $<TARGET_FILE:nilcompiler>)
     set_tests_properties(nil.library-assertion-paths PROPERTIES LABELS "tools;sdk;rc" TIMEOUT 60)
+    # The full framework supplies the sibling execution tools and nilstd.
+    if(CMAKE_PROJECT_NAME STREQUAL "NILFramework" AND NIL_ENABLE_LLVM AND
+       LLVM_FOUND AND NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME nil.native-monotonic-clock
+            COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_monotonic_clock.py"
+                --compiler $<TARGET_FILE:nilcompiler>
+                --interpreter $<TARGET_FILE:nilinterpreter>
+                --assembler $<TARGET_FILE:nilassembler>
+                --linker $<TARGET_FILE:nillinker>
+                --runtime $<TARGET_FILE:nilruntime>
+                --stdlib "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src")
+        set_tests_properties(nil.native-monotonic-clock PROPERTIES
+            LABELS "native;runtime;stdlib" TIMEOUT 120)
+    endif()
+    if(NOT NILCOMPILER_STANDALONE)
+        add_test(NAME nil.scratchpad
+            COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/scratchpad.py"
+                --compiler $<TARGET_FILE:nilcompiler>
+                --interpreter $<TARGET_FILE:nilinterpreter>
+                --llvm "${NIL_ENABLE_LLVM}")
+        set_tests_properties(nil.scratchpad PROPERTIES LABELS "ny;matrix;routes" TIMEOUT 180)
+        add_test(NAME matrix.expression-joins
+            COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/expression_joins.py"
+                --compiler $<TARGET_FILE:nilcompiler>
+                --interpreter $<TARGET_FILE:nilinterpreter>
+                --nilstd "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src")
+        set_tests_properties(matrix.expression-joins PROPERTIES LABELS "matrix;routes;rc" TIMEOUT 180)
+    endif()
     add_executable(ny_preprocessor_identity_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/preprocessor_identity_tests.cpp")
     target_link_libraries(ny_preprocessor_identity_tests PRIVATE nilcompiler_core)
@@ -330,6 +420,9 @@ target_compile_definitions(
         NIL_NATIVE_LINKER_DRIVER="${NIL_NATIVE_LINKER_DRIVER}"
         NY_NATIVE_INSTALL_LIBDIR="${CMAKE_INSTALL_LIBDIR}"
 )
+
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/NilNativeYamlLink.cmake")
+nil_configure_native_yaml_link(nilcompiler)
 
 if(MSVC)
     target_compile_options(nilcompiler PRIVATE /permissive)
