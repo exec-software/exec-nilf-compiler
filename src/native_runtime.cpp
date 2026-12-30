@@ -6,6 +6,7 @@
 #include "../../common/content_digest.hpp"
 #include "../../common/windows_environment.hpp"
 #include "ordinary_io_intrinsic.hpp"
+#include "image_bgr24.hpp"
 #include "array_window.hpp"
 #include "byte_xor.hpp"
 #include "dynamic_type.hpp"
@@ -2162,6 +2163,20 @@ std::int32_t nyrt_array_try_fill_rows(void *value, std::uint32_t expected_kind,
         for (std::uint64_t i = 0; i < count; ++i)
           store_value(*array, start + i, item);
       });
+}
+
+std::int32_t nyrt_image_try_pack_bgr24(const void *pixels, std::int64_t width,
+                                       std::int64_t height, std::int64_t scale,
+                                       void *destination, std::int64_t offset) noexcept {
+  const auto *source = checked_array(pixels, NYRT_ARRAY_I32);
+  auto *target = checked_array(destination, NYRT_ARRAY_U8);
+  if (!source || !target)
+    return 0;
+  const auto *input = static_cast<const std::int32_t *>(source->data);
+  auto *output = static_cast<std::uint8_t *>(target->data);
+  return ny::bgr24::pack(source->length, width, height, scale, target->length, offset,
+      [&](std::size_t i) { return input[i]; },
+      [&](std::size_t i, std::uint8_t b) { output[i] = b; });
 }
 
 std::int32_t nyrt_array_push(void *value, std::uint32_t expected_kind,

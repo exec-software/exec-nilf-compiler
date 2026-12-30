@@ -1,4 +1,5 @@
 #include "llvm_backend.hpp"
+#include "image_bgr24.hpp"
 #include "array_intrinsic.hpp"
 #include "binding_reference.hpp"
 #include "codegen.hpp"
@@ -3175,6 +3176,36 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
       return impl_->builder->CreateZExt(status, word, "ny.array.filled");
     };
 
+    // The annotated Ny wrapper and direct NIL calls share one ABI. Direct
+    // integer constants can be machine words, so check their i32 range too.
+    const auto emit_pack_bgr24 = [&](std::vector<llvm::Value *> args) -> llvm::Value * {
+      for (std::size_t i = 0; i < args.size(); ++i) {
+        auto *value = args[i];
+        const auto actual = normalize_nil_type(impl_->nilType(value));
+        const std::string expected = bgr24::parameters[i];
+        if (expected == "i32") {
+          if (!value->getType()->isIntegerTy() || (actual != "i32" && actual != "i64")) {
+            std::cerr << "[NativeCodegen] image.try_pack_bgr24 requires integer dimensions and offset\n";
+            return nullptr;
+          }
+          args[i] = impl_->coerceToI64(value);
+          checked_range(args[i], std::numeric_limits<std::int32_t>::min(),
+                        "image.try_pack_bgr24 requires signed i32 dimensions and offset");
+        } else if (!value->getType()->isPointerTy() || actual != expected) {
+          std::cerr << "[NativeCodegen] image.try_pack_bgr24 requires " << expected
+                    << " at argument " << i + 1 << '\n';
+          return nullptr;
+        }
+      }
+      auto *word = llvm::Type::getInt64Ty(ctx);
+      auto *pointer = llvm::PointerType::getUnqual(ctx);
+      auto *type = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx),
+          {pointer, word, word, word, pointer, word}, false);
+      auto runtime = impl_->module->getOrInsertFunction("nyrt_image_try_pack_bgr24", type);
+      auto *status = impl_->builder->CreateCall(runtime, args);
+      return impl_->builder->CreateZExt(status, word, "ny.image.packed");
+    };
+
     // Lower parameters to local variables
     size_t arg_idx = 0;
     for (auto &arg : impl_->current_function->args()) {
@@ -4516,6 +4547,23 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           impl_->builder->CreateRet(value);
           annotation_handled = true;
         }
+      } else if (dispatch_name == "@intrinsic" && dispatch_provider == bgr24::name) {
+        auto *function = impl_->current_function;
+        bool valid = fn.params.size() == bgr24::parameters.size() &&
+            function->arg_size() == fn.params.size() &&
+            normalize_nil_type(fn.return_type) == "bool" && function->getReturnType()->isIntegerTy(64);
+        for (std::size_t i = 0; valid && i < fn.params.size(); ++i)
+          valid = normalize_nil_type(nil_parameter_type(fn.params[i])) == bgr24::parameters[i];
+        if (!valid) {
+          std::cerr << "[NativeCodegen] image.try_pack_bgr24 requires its exact typed signature\n";
+          return false;
+        }
+        std::vector<llvm::Value *> args;
+        for (auto &arg : function->args()) args.push_back(&arg);
+        auto *packed = emit_pack_bgr24(std::move(args));
+        if (!packed) return false;
+        impl_->builder->CreateRet(packed);
+        annotation_handled = true;
       } else if (dispatch_name == "@intrinsic" &&
                  (dispatch_provider == "array.try_fill_range" || dispatch_provider == "array.try_fill_rows")) {
         auto *function = impl_->current_function;
@@ -7940,6 +7988,20 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             if (reading) impl_->pushValue(value, "text");
             break;
           }
+          if (func_name == bgr24::name) {
+            if (!bgr24::valid_call(minstr.args) ||
+                impl_->value_stack.size() < bgr24::parameters.size()) {
+              std::cerr << "[NativeCodegen] " << bgr24::invalid_call << '\n';
+              return false;
+            }
+            std::vector<llvm::Value *> args(bgr24::parameters.size());
+            for (auto it = args.rbegin(); it != args.rend(); ++it)
+              *it = impl_->popValue();
+            auto *packed = emit_pack_bgr24(std::move(args));
+            if (!packed) return false;
+            impl_->pushValue(packed, "bool");
+            break;
+          }
           if (is_array_intrinsic(func_name) && minstr.args.size() == 5) {
             array_intrinsic_contract contract;
             try {
@@ -10355,6 +10417,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_array_get", &nyrt_array_get);
   expose_runtime_symbol("nyrt_array_set", &nyrt_array_set);
   expose_runtime_symbol("nyrt_array_try_fill_range", &nyrt_array_try_fill_range);
+  expose_runtime_symbol("nyrt_image_try_pack_bgr24", &nyrt_image_try_pack_bgr24);
   expose_runtime_symbol("nyrt_array_try_fill_rows", &nyrt_array_try_fill_rows);
   expose_runtime_symbol("nyrt_array_push", &nyrt_array_push);
   expose_runtime_symbol("nyrt_buffer_new", &nyrt_buffer_new);
