@@ -154,7 +154,9 @@ struct runtime_context {
     std::vector<saved_fault> saved;
   };
   std::vector<std::string> arguments;
-  std::vector<std::unique_ptr<nyrt_array>> arrays;
+  // Index the owners themselves. Rehashing cannot move the descriptors,
+  // and collection erases the lookup and ownership in one operation.
+  std::unordered_map<const void *, std::unique_ptr<nyrt_array>> arrays;
   std::vector<std::unique_ptr<nyrt_buffer>> buffers;
   std::vector<allocation> allocations;
   // Only text with interior zero bytes needs extra metadata. Literal addresses
@@ -348,15 +350,9 @@ nyrt_array *checked_array(void *value, std::uint32_t kind) noexcept {
   // context before any descriptor memory is read. This makes forged and stale
   // handles fail closed instead of turning validation itself into an invalid
   // memory access.
-  nyrt_array *array = nullptr;
-  for (const auto &candidate : context.arrays) {
-    if (candidate.get() == value) {
-      array = candidate.get();
-      break;
-    }
-  }
-  if (array == nullptr)
-    return nullptr;
+  const auto owner = context.arrays.find(value);
+  if (owner == context.arrays.end()) return nullptr;
+  auto *array = owner->second.get();
 
   const std::uint64_t expected_stride = stride_for_kind(kind);
   std::size_t expected_bytes = 0;
@@ -496,7 +492,7 @@ nyrt_array *make_array(std::uint32_t kind, std::uint64_t length,
 
   nyrt_array *result = array.get();
   try {
-    context.arrays.push_back(std::move(array));
+    if (!context.arrays.emplace(result, std::move(array)).second) return nullptr;
     account_managed_bytes(byte_count);
     account_managed_bytes(sizeof(nyrt_array));
     account_managed_bytes(element_type.size());
@@ -643,13 +639,10 @@ void validate_array_value(std::uint32_t kind, std::uint64_t value) noexcept {
 
 void validate_nested_array_value(std::string_view type, std::uint64_t value) noexcept {
   const auto *pointer = reinterpret_cast<const void *>(static_cast<std::uintptr_t>(value));
-  const nyrt_array *child = nullptr;
-  // Validate membership before reading even the kind from an opaque word.
-  for (const auto &candidate : context.arrays)
-    if (candidate.get() == pointer) {
-      child = checked_array(pointer, candidate->kind);
-      break;
-    }
+  // Read the kind only from an owned descriptor.
+  const auto owner = context.arrays.find(pointer);
+  const auto *child = owner == context.arrays.end() ? nullptr
+      : checked_array(pointer, owner->second->kind);
   if (!child || !nested_array_identity(type))
     nyrt_fail("NIL native runtime error: nested array requires a live typed child array\n");
   const auto expected = type.substr(6, type.size() - 7);
@@ -1356,7 +1349,7 @@ void nyrt_context_end() noexcept {
   context.pending_fault.reset();
   std::vector<runtime_context::fault_frame>().swap(context.fault_frames);
   context.next_fault_frame = 1;
-  std::vector<std::unique_ptr<nyrt_array>>().swap(context.arrays);
+  decltype(context.arrays)().swap(context.arrays);
   std::vector<std::unique_ptr<nyrt_buffer>>().swap(context.buffers);
   for (const auto &allocation : context.allocations)
     std::free(allocation.data);
@@ -1776,7 +1769,7 @@ void nyrt_fault_v1_report_uncaught() noexcept {
 std::uint64_t nyrt_managed_bytes() noexcept {
   std::uint64_t total = 0;
   for (const auto &item : context.allocations) total += item.size;
-  for (const auto &item : context.arrays)
+  for (const auto &[address, item] : context.arrays)
     total += sizeof(nyrt_array) + item->allocated_bytes + item->element_type_size;
   return total;
 }
@@ -1808,8 +1801,8 @@ void nyrt_collect() noexcept {
       addresses.emplace(reinterpret_cast<std::uintptr_t>(item.data), objects.size());
       objects.push_back({item.data, item.size, nullptr});
     }
-    for (const auto &item : context.arrays) {
-      addresses.emplace(reinterpret_cast<std::uintptr_t>(item.get()), objects.size());
+    for (const auto &[address, item] : context.arrays) {
+      addresses.emplace(reinterpret_cast<std::uintptr_t>(address), objects.size());
       objects.push_back({item.get(), sizeof(nyrt_array), item.get()});
     }
     std::vector<std::size_t> pending;
@@ -1875,12 +1868,14 @@ void nyrt_collect() noexcept {
           std::free(item.data);
           return true;
         }), context.allocations.end());
-    context.arrays.erase(std::remove_if(context.arrays.begin(), context.arrays.end(),
-        [&](const auto &item) {
-          if (live(item.get())) return false;
-          context.profile.release(item.get());
-          return true;
-        }), context.arrays.end());
+    for (auto it = context.arrays.begin(); it != context.arrays.end();) {
+      if (live(it->first)) {
+        ++it;
+      } else {
+        context.profile.release(it->first);
+        it = context.arrays.erase(it);
+      }
+    }
     context.allocated_since_collection = 0;
     if (profiling) {
       const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(

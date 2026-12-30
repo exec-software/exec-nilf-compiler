@@ -41,6 +41,7 @@ printf '40 plus 2\n' | nilcompiler --evaluate-submission -
 - [Single Unicode scalar conversions](docs/design/NIL-0253-hosted-unicode-scalars.md)
 - [Game audio on first playback](docs/design/NIL-0255-defer-game-audio.md)
 - [Counted hosted text](docs/design/NIL-0287-counted-hosted-text.md)
+- [Indexed native array ownership](docs/design/NIL-0290-index-array-owners.md)
 - [Record, replay and compare proofs](docs/tools/proof-records.md)
 
 ## Source package
