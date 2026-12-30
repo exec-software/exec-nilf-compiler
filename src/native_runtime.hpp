@@ -336,6 +336,10 @@ std::uint64_t nyrt_array_get(const void *array, std::uint32_t expected_kind,
                              std::int64_t index) noexcept;
 std::int32_t nyrt_array_set(void *array, std::uint32_t expected_kind,
                             std::int64_t index, std::uint64_t value) noexcept;
+// Validate the entire window before the first write. An empty suffix is valid.
+std::int32_t nyrt_array_try_fill_range(void *array, std::uint32_t expected_kind,
+                                       std::int64_t offset, std::int64_t count,
+                                       std::uint64_t item) noexcept;
 std::int32_t nyrt_array_push(void *array, std::uint32_t expected_kind,
                              std::uint64_t value) noexcept;
 

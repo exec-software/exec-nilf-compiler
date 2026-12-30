@@ -6,6 +6,7 @@
 #include "../../common/content_digest.hpp"
 #include "../../common/windows_environment.hpp"
 #include "ordinary_io_intrinsic.hpp"
+#include "array_window.hpp"
 #include "byte_xor.hpp"
 #include "dynamic_type.hpp"
 #include "database_runtime.hpp"
@@ -2139,6 +2140,21 @@ std::int32_t nyrt_array_set(void *value, std::uint32_t expected_kind,
   if (index < 0 || static_cast<std::uint64_t>(index) >= array->length)
     return 0;
   store_value(*array, static_cast<std::uint64_t>(index), item);
+  return 1;
+}
+
+std::int32_t nyrt_array_try_fill_range(void *value, std::uint32_t expected_kind,
+                                       std::int64_t offset, std::int64_t count,
+                                       std::uint64_t item) noexcept {
+  auto *array = checked_array(value, expected_kind);
+  if (!array)
+    return 0;
+  validate_array_item(*array, item);
+  if (!ny::valid_array_window(array->length, offset, count))
+    return 0;
+  const auto first = static_cast<std::uint64_t>(offset);
+  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(count); ++i)
+    store_value(*array, first + i, item);
   return 1;
 }
 

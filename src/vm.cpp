@@ -10,6 +10,7 @@
 #include "nil_import.hpp"
 #include "builtin_call.hpp"
 #include "array_intrinsic.hpp"
+#include "array_window.hpp"
 #include "binary32.hpp"
 #include "binding_reference.hpp"
 #include "matrix_hag_bridge.hpp"
@@ -3905,6 +3906,23 @@ void VM::executeInstruction(const Instruction &instr) {
       if (index < std::numeric_limits<std::int32_t>::min() ||
           index > std::numeric_limits<std::int32_t>::max())
         throw std::runtime_error("array index is outside the i32 range");
+      if (contract.operation == array_intrinsic_operation::try_fill_range) {
+        const auto count = integer(2);
+        if (count < std::numeric_limits<std::int32_t>::min() ||
+            count > std::numeric_limits<std::int32_t>::max())
+          throw std::runtime_error("array fill count is outside the i32 range");
+        const auto value = canonical_pointer_value(block, args[3], fn_name);
+        const bool valid = valid_array_window(block.array_size(), index, count);
+        if (valid && count != 0) {
+          if (block.compact_bytes())
+            std::fill_n(block.byte_data.begin() + index, count,
+                        static_cast<char>(std::get<std::int64_t>(value)));
+          else
+            std::fill_n(block.data.begin() + index, count, value);
+        }
+        pushStack(static_cast<std::int64_t>(valid));
+        return;
+      }
       const bool in_bounds = index >= 0 &&
           static_cast<std::uint64_t>(index) < block.array_size();
       if (contract.operation == array_intrinsic_operation::get) {

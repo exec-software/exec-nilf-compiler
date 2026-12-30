@@ -1583,11 +1583,15 @@ nil_fault_analysis analyze_fault_body(const nil_function &function,
                    : state.stack[start] != "#typed:array<" + contract.element + ">")
           fail("array intrinsic requires its exact proven array or integer size operand", pc);
         (void)checked_array_element("#typed:array<" + contract.element + ">");
-        if (contract.operation == array_intrinsic_operation::create || contract.operation == array_intrinsic_operation::set)
+        const bool fill = contract.operation == array_intrinsic_operation::try_fill_range;
+        const bool set = contract.operation == array_intrinsic_operation::set;
+        if (create || set || fill)
           check_array_value(contract.element, state.stack.back());
-        if ((contract.operation == array_intrinsic_operation::get || contract.operation == array_intrinsic_operation::set) &&
+        if ((contract.operation == array_intrinsic_operation::get || set || fill) &&
             !integer_category(state.stack[start + 1]))
           fail("array index requires an integer", pc);
+        if (fill && !integer_category(state.stack[start + 2]))
+          fail("array fill count requires an integer", pc);
         pop(contract.argument_count);
         if (contract.result != "void") state.stack.push_back(stack_type(contract.result, module));
         break;

@@ -1740,7 +1740,10 @@ public:
       expected = {"array<" + contract.element + ">"};
       if (contract.operation != array_intrinsic_operation::length)
         expected.push_back("i32");
-      if (contract.operation == array_intrinsic_operation::set)
+      if (contract.operation == array_intrinsic_operation::try_fill_range)
+        expected.push_back("i32");
+      if (contract.operation == array_intrinsic_operation::set ||
+          contract.operation == array_intrinsic_operation::try_fill_range)
         expected.push_back(contract.element);
     }
     if (declaration.params.size() != expected.size())
