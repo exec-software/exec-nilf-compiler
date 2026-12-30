@@ -1,4 +1,4 @@
-# NIL-0257: Preserve embedded zero bytes in hosted text
+# NIL-0287: Preserve embedded zero bytes in hosted text
 
 **Status:** Implemented in the interpreter, hosted LLVM backend and runtime.
 
