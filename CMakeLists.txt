@@ -408,7 +408,7 @@ if(BUILD_TESTING)
                 ${authoring_tools} --llvm "${NIL_ENABLE_LLVM}"
                 --hive-root "${CMAKE_CURRENT_SOURCE_DIR}/../hive"
                 --nilstd "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src")
-        set_tests_properties(nil.kernels PROPERTIES LABELS "ny;matrix;hive;routes" TIMEOUT 240)
+        set_tests_properties(nil.kernels PROPERTIES LABELS "ny;matrix;hive;routes" TIMEOUT 420)
         set(record_operator_mode)
         if(NIL_ENABLE_LLVM)
             set(record_operator_mode --native)

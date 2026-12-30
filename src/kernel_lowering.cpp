@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "kernel_lowering.hpp"
 #include "numeric_literal.hpp"
+#include <algorithm>
 
 namespace ny::detail {
 namespace {
@@ -13,6 +14,7 @@ using namespace std;
 // independently of argument evaluation in a backend.
 class kernel_lowering {
   const ast_function_decl &source;
+  const kernel_scope &helpers;
   const authoring_error &report;
   shared_ptr<ast_block_stmt> body;
   struct handle {
@@ -20,7 +22,11 @@ class kernel_lowering {
     string type;
     explicit operator bool() const { return !local.empty(); }
   };
-  unordered_map<string, handle> values;
+  using bindings = unordered_map<string, handle>;
+  bindings values;
+  vector<const ast_function_decl *> active;
+  size_t calls = 0;
+  size_t expressions = 0;
   size_t operations = 0;
   bool failed = false;
 
@@ -143,9 +149,59 @@ class kernel_lowering {
                 line);
   }
 
-  handle expr(const ast_expr_ptr &e, bool guarded = false) {
+  handle expand(const ast_call_expr &call, bool guarded) {
+    const auto line = call.line;
+    if (!call.argument_names.empty() || !call.type_args.empty())
+      return error(line,
+                   "requires positional arguments without type arguments");
+    auto id = dynamic_cast<ast_identifier_expr *>(call.callee.get());
+    auto found = id ? helpers.find(id->name) : helpers.end();
+    if (found == helpers.end() || values.count(id->name) ||
+        id->name.find("::") != string::npos)
+      return error(line, "calls require a unique same-module @kernel function");
+    const auto &helper = *found->second;
+    if (find(active.begin(), active.end(), &helper) != active.end())
+      return error(line,
+                   "cannot expand a recursive call to '" + id->name + "'");
+    if (active.size() >= 32)
+      return error(line, "exceeds the nesting limit of 32 kernel bodies");
+    if (++calls > 4096)
+      return error(line, "exceeds the 4096 call limit");
+    if (helper.params.size() != call.args.size())
+      return error(line, "argument count does not match '" + id->name + "'");
+    if (helper.return_type != source.return_type)
+      return error(line, "composed functions must have the same width");
+
+    // Arguments execute once in the caller's environment. In particular,
+    // two decoded HVB graphs may use the same internal __hvb_* names.
+    bindings frame;
+    for (size_t i = 0; i < call.args.size(); ++i) {
+      auto value = expr(call.args[i], guarded);
+      if (!value)
+        return {};
+      const auto &param = helper.params[i];
+      if (param.type_name != source.return_type ||
+          param.type_name != value.type)
+        return error(line, "arguments and parameters must have the same width");
+      frame.emplace(param.name, std::move(value));
+    }
+    values.swap(frame);
+    active.push_back(&helper);
+    auto result = compute(helper, guarded);
+    active.pop_back();
+    values.swap(frame);
+    if (result && result.type != helper.return_type)
+      return error(line,
+                   "helper expression and result must have the same width");
+    return result;
+  }
+
+  handle expr(const ast_expr_ptr &e, bool guarded) {
     if (failed)
       return {};
+    // Alias-only helpers can do substantial work without emitting a node.
+    if (++expressions > 65536)
+      return error(source.line, "exceeds the 65536 expression expansion limit");
     if (!e)
       return error(source.line, "requires an initialized expression");
     const int line = e->line;
@@ -156,6 +212,8 @@ class kernel_lowering {
                                "'. Use a parameter or an immutable local");
       return it->second;
     }
+    if (auto call = dynamic_cast<ast_call_expr *>(e.get()))
+      return expand(*call, guarded);
     if (auto n = dynamic_cast<ast_number_literal *>(e.get())) {
       integer_literal_info info;
       if (parse_integer_literal(n->value, info) ||
@@ -193,16 +251,57 @@ class kernel_lowering {
           {ref(test.local, line), ref(yes.local, line), ref(no.local, line)},
           yes.type, line);
     }
-    return error(
-        line,
-        "requires pure integer expressions, without calls, effects or casts");
+    return error(line,
+                 "requires pure integer expressions, without effects or casts");
+  }
+
+  // A strict selection evaluates both arms. Carry that restriction through
+  // every helper binding, including locals created before its return.
+  handle compute(const ast_function_decl &fn, bool guarded) {
+    const int line = fn.line;
+    auto block = dynamic_cast<ast_block_stmt *>(fn.body.get());
+    if (!block)
+      return error(line, "requires a function body");
+    handle result;
+    for (const auto &stmt : block->statements) {
+      if (auto decl = dynamic_cast<ast_decl_stmt *>(stmt.get())) {
+        auto local = dynamic_cast<ast_variable_decl *>(decl->declaration.get());
+        if (!local || local->is_mut || !local->initializer ||
+            !local->tuple_bindings.empty() || values.count(local->name)) {
+          error(stmt->line, "requires distinct immutable initialized locals");
+          return {};
+        }
+        auto value = expr(local->initializer, guarded);
+        if (!value)
+          return {};
+        if (local->type_name && *local->type_name != value.type) {
+          error(local->line,
+                "cannot change the width of a local. Use the inferred type");
+          return {};
+        }
+        values[local->name] = std::move(value);
+      } else if (auto ret = dynamic_cast<ast_return_stmt *>(stmt.get());
+                 ret && stmt == block->statements.back()) {
+        result = expr(ret->value, guarded);
+      } else {
+        error(stmt->line,
+              "requires straight-line bindings followed by one return");
+        return {};
+      }
+    }
+    if (!result || result.type == "bool") {
+      error(line, "requires a final integer return");
+      return {};
+    }
+    return result;
   }
 
   handle graph;
 
 public:
-  kernel_lowering(const ast_function_decl &fn, const authoring_error &diagnose)
-      : source(fn), report(diagnose),
+  kernel_lowering(const ast_function_decl &fn, const kernel_scope &scope,
+                  const authoring_error &diagnose)
+      : source(fn), helpers(scope), report(diagnose),
         body(make_shared<ast_block_stmt>(fn.line)) {}
 
   shared_ptr<ast_function_decl> lower(const string &name) {
@@ -236,37 +335,10 @@ public:
           "hive_param", {ref(graph.local, line), number(to_string(i), line)},
           *source.return_type, line);
     }
-    handle result;
-    for (const auto &stmt : block->statements) {
-      if (auto decl = dynamic_cast<ast_decl_stmt *>(stmt.get())) {
-        auto local = dynamic_cast<ast_variable_decl *>(decl->declaration.get());
-        if (!local || local->is_mut || !local->initializer ||
-            !local->tuple_bindings.empty() || values.count(local->name)) {
-          error(stmt->line, "requires distinct immutable initialized locals");
-          return {};
-        }
-        auto value = expr(local->initializer);
-        if (!value)
-          return {};
-        if (local->type_name && *local->type_name != value.type) {
-          error(local->line,
-                "cannot change the width of a local. Use the inferred type");
-          return {};
-        }
-        values[local->name] = std::move(value);
-      } else if (auto ret = dynamic_cast<ast_return_stmt *>(stmt.get());
-                 ret && stmt == block->statements.back()) {
-        result = expr(ret->value);
-      } else {
-        error(stmt->line,
-              "requires straight-line bindings followed by one return");
-        return {};
-      }
-    }
-    if (!result || result.type == "bool") {
-      error(line, "requires a final integer return");
+    active.push_back(&source);
+    auto result = compute(source, false);
+    if (!result)
       return {};
-    }
     body->statements.push_back(
         make_shared<ast_return_stmt>(ref(result.local, line), line));
     vector<ast_param> params{
@@ -283,7 +355,8 @@ public:
 
 shared_ptr<ast_function_decl> kernel_builder(const ast_function_decl &fn,
                                              const string &name,
+                                             const kernel_scope &helpers,
                                              const authoring_error &report) {
-  return kernel_lowering(fn, report).lower(name);
+  return kernel_lowering(fn, helpers, report).lower(name);
 }
 } // namespace ny::detail

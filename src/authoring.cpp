@@ -203,6 +203,7 @@ bool lower_authoring(ast_program &program, const authoring_error &report) {
   // symbols, on the other hand, must never replace a user declaration.
   unordered_map<string, unordered_set<string>> occupied;
   unordered_set<string> hive_imports;
+  unordered_map<string, detail::kernel_scope> helpers;
   string page;
   auto unsupported = [&](const ast_decl &d) {
     for (auto &a : d.annotations) {
@@ -220,7 +221,13 @@ bool lower_authoring(ast_program &program, const authoring_error &report) {
     if (auto mod = dynamic_cast<ast_module_decl *>(d.get()))
       page = mod->name;
     if (auto fn = dynamic_cast<ast_function_decl *>(d.get())) {
-      occupied[page].insert(fn->name);
+      // Collect before consuming annotations so source order is irrelevant.
+      // An ordinary overload also prevents unambiguous early expansion.
+      if (!occupied[page].insert(fn->name).second)
+        helpers[page].erase(fn->name);
+      else if (any_of(fn->annotations.begin(), fn->annotations.end(),
+                      [](const auto &a) { return a.has_name("kernel"); }))
+        helpers[page].emplace(fn->name, fn);
       continue;
     }
     if (auto dependency = dynamic_cast<ast_import_decl *>(d.get()))
@@ -229,7 +236,8 @@ bool lower_authoring(ast_program &program, const authoring_error &report) {
         hive_imports.insert(page);
     unsupported(*d);
     if (auto var = dynamic_cast<ast_variable_decl *>(d.get()))
-      occupied[page].insert(var->name);
+      if (!occupied[page].insert(var->name).second)
+        helpers[page].erase(var->name);
     if (auto cl = dynamic_cast<ast_class_decl *>(d.get()))
       for (auto &m : cl->methods)
         unsupported(*m);
@@ -296,7 +304,8 @@ bool lower_authoring(ast_program &program, const authoring_error &report) {
       else if (!hooks.empty())
         report(fn->line,
                "@kernel cannot omit the behavior of a @decorate hook");
-      else if (auto builder = detail::kernel_builder(*fn, *kernel, report))
+      else if (auto builder =
+                   detail::kernel_builder(*fn, *kernel, helpers[page], report))
         decls.push_back(std::move(builder));
     }
     if (!hooks.empty()) {

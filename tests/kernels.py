@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 
-NY = """module terrain
+SIMPLE = """module terrain
 import nil.std.hive
 
 @kernel(build_cost)
@@ -21,14 +21,47 @@ fn cost(x: i32, y: i32) -> i32
 end fn
 """
 
+# All four source forms call helpers declared later. Their x and scaled bindings
+# intentionally overlap the caller's. The caller still needs its original x.
+NY = """module terrain
+import nil.std.hive
+
+@kernel(build_cost)
+fn cost(x: i32, y: i32) -> i32
+    let scaled = adjust(x - y, -3)
+    return scaled / 2 + scaled % 5 - x
+end fn
+
+@kernel(build_adjust)
+fn adjust(x: i32, k: i32) -> i32
+    let scaled = mix(x, k)
+    return scaled + x
+end fn
+
+@kernel(build_mix)
+fn mix(x: i32, k: i32) -> i32
+    return x * k + k
+end fn
+"""
+
 MATRIX = """book terrain
 read everything from nil.std.hive
 
 note kernel with build-cost
 cost receives x as override integer, y as override integer returns override integer begin paragraph
-    value delta is x minus y
-    value scaled is delta times negative 3
-    give (scaled over 2) plus (scaled remainder 5)
+    value scaled is adjust with (x minus y), negative 3
+    give (scaled over 2) plus (scaled remainder 5) minus x
+end paragraph
+
+note kernel with build-adjust
+adjust receives x as override integer, k as override integer returns override integer begin paragraph
+    value scaled is mix with x, k
+    give scaled plus x
+end paragraph
+
+note kernel with build-mix
+mix receives x as override integer, k as override integer returns override integer begin paragraph
+    give x times k plus k
 end paragraph
 """
 
@@ -74,23 +107,37 @@ end fn
 def tree():
     from hive import hvb
 
-    x, y, scaled = hvb.refs("x", "y", "scaled")
-    cost = hvb.fn("cost", ["x", "y"], "i32",
-                  hvb.let("delta", x - y), hvb.let("scaled", hvb.ref("delta") * -3),
-                  hvb.ret(scaled // 2 + scaled % 5))
+    x, y, k, scaled = hvb.refs("x", "y", "k", "scaled")
+
+    def kernel(name, params, *body):
+        function = hvb.fn(name, params, "i32", *body)
+        return hvb.decorate(function, hvb.annotation("kernel", "build_" + name))
+
     return (hvb.module("terrain") + hvb.link("nil.std.hive") +
-            hvb.decorate(cost, hvb.annotation("kernel", "build_cost")))
+            kernel("cost", ["x", "y"], hvb.let("scaled", hvb.call("adjust", x - y, -3)),
+                   hvb.ret(scaled // 2 + scaled % 5 - x)) +
+            kernel("adjust", ["x", "k"], hvb.let("scaled", hvb.call("mix", x, k)),
+                   hvb.ret(scaled + x)) +
+            kernel("mix", ["x", "k"], hvb.ret(x * k + k)))
 
 
 def graph():
     from hive import annotation, fn, link, module, unit
 
+    @fn(annotations=[annotation("kernel", "build_mix")])
+    def mix(x, k):
+        return x * k + k
+
+    @fn(annotations=[annotation("kernel", "build_adjust")])
+    def adjust(x, k):
+        return mix(x, k) + x
+
     @fn(annotations=[annotation("kernel", "build_cost")])
     def cost(x, y):
-        scaled = (x - y) * -3
-        return scaled / 2 + scaled % 5
+        scaled = adjust(x - y, -3)
+        return scaled / 2 + scaled % 5 - x
 
-    return unit(module("terrain"), link("nil.std.hive"), cost)
+    return unit(module("terrain"), link("nil.std.hive"), cost, adjust, mix)
 
 
 def reference(wide):
@@ -106,8 +153,11 @@ def reference(wide):
         magnitude = (delta < 0).select(-delta, delta)
         answer = 5000000000 + magnitude * 2
     else:
-        scaled = (x - y) * -3
-        answer = scaled / 2 + scaled % 5
+        # The flattened graph needs no helper declarations. The computed
+        # argument and the literal each get one node even though both recur.
+        delta, k = x - y, g(-3)
+        scaled = delta * k + k + delta
+        answer = scaled / 2 + scaled % 5 - x
     g.ret(answer)
     return answer.id, module("replay") + bytes(g)
 
@@ -153,7 +203,7 @@ def main():
                               encoding="utf-8")
             consumer = work / "consumer.ny"
             consumer.write_text(CONSUMER, encoding="utf-8")
-            expected = "5000000006\n5000000008\n" if wide else "-11\n16\n"
+            expected = "5000000006\n5000000008\n" if wide else "-20\n8\n"
             node_id, expected_bytes = reference(wide)
             snapshot = work / "replay.hvb"
             for mode in modes:
@@ -174,10 +224,10 @@ def main():
         check("graph", "hvb", graph())
         check("wide", "ny", WIDE, wide=True)
 
-        def reject(name, source, message, caller=None):
+        def reject(name, source, message, caller=None, *, extension="ny"):
             work = root / name
             work.mkdir()
-            provider = work / "terrain.ny"
+            provider = work / ("terrain." + extension)
             provider.write_text(source, encoding="utf-8")
             sources = [provider]
             if caller:
@@ -191,7 +241,8 @@ def main():
                 if image.exists() or message not in result.stderr:
                     raise AssertionError((name, flags, message, result.stderr))
 
-        base = NY + "fn main() -> i32\n    return 0\nend fn\n"
+        entry = "fn main() -> i32\n    return 0\nend fn\n"
+        base = SIMPLE + entry
         reject("parameter-width", base.replace("y: i32", "y: i64"), "result width")
         reject("result-width", base.replace("y: i32) -> i32", "y: i32) -> i64"), "result width")
         reject("external", base.replace("@kernel", "@intrinsic(test)\n@kernel"), "NIL implementation")
@@ -200,8 +251,6 @@ def main():
                "change the width")
         reject("hook", base.replace("@kernel", "@decorate(hook)\n@kernel"), "@decorate hook")
         reject("mutable", base.replace("let scaled", "let mut scaled"), "immutable")
-        reject("call", base.replace("x - y", "helper(x) - y") +
-               "fn helper(n: i32) -> i32\n    return n\nend fn\n", "without calls")
         reject("effect", base.replace("let delta", "println(x)\n    let delta"), "straight-line")
         reject("branch", base.replace("let delta", "if x < y then return 0 end if\n    let delta"),
                "straight-line")
@@ -215,6 +264,49 @@ def main():
             guarded = f"if y == 0 then 0 else x {operator} y end if"
             reject("guarded-" + ("div" if operator == "/" else "mod"),
                    base.replace("x - y", guarded), "conditional arm")
+
+        composed = NY + entry
+        resolution = "unique same-module @kernel"
+        reject("unmarked", composed.replace("@kernel(build_mix)", ""), resolution)
+        reject("unknown", composed.replace("mix(x, k)", "missing(x, k)"), resolution)
+        reject("overloaded", composed +
+               "fn mix(x: i64, k: i64) -> i64\n    return x + k\nend fn\n", resolution)
+        reject("shadowed", composed.replace("let scaled = mix", "let mix = 1\n    let scaled = mix"),
+               resolution)
+        reject("arity", composed.replace("mix(x, k)", "mix(x)"), "argument count")
+        reject("named", MATRIX.replace("mix with x, k", "mix with x being x, k being k"),
+               "positional", extension="matrix")
+        reject("recursive", composed.replace("mix(x, k)", "adjust(x, k)"), "recursive")
+        reject("cycle", composed.replace("x * k + k", "adjust(x, k)"), "recursive")
+        reject("callee-width", composed.replace("mix(x: i32, k: i32) -> i32",
+                                                 "mix(x: i64, k: i64) -> i64"), "same width")
+        for name, argument, result in (("narrow-argument", "1", "x"), ("narrow-result", "delta", "1")):
+            reject(name, WIDE.replace("5000000000 + magnitude * 2", f"helper({argument})") +
+                   f"@kernel(build_helper)\nfn helper(x: i64) -> i64\n    return {result}\nend fn\n" +
+                   entry, "same width")
+        guarded = composed.replace("adjust(x - y, -3)", "if y == 0 then 0 else adjust(x, y) end if")
+        reject("guarded-helper", guarded.replace("return x * k + k",
+                                                   "let q = x / k\n    return q"), "conditional arm")
+
+        # Alias-only calls emit no graph operations. Bound stack depth and
+        # total expansion separately even when the output would fit one node.
+        def chain(length, double=False):
+            pages = ["module terrain", "import nil.std.hive"]
+            for i in range(length):
+                value = "x"
+                if i + 1 < length:
+                    value = f"f{i + 1}(x)"
+                    if double:
+                        value = f"f{i + 1}({value})"
+                pages.append(f"@kernel(build_{i})\nfn f{i}(x: i32) -> i32\n    return {value}\nend fn")
+            return "\n".join([*pages, entry])
+
+        reject("deep", chain(33), "nesting limit")
+        reject("expansion", chain(13, double=True), "4096 call limit")
+        # 4,094 calls, with 2,048 visits to a leaf that only aliases its input.
+        aliases = "".join(f"    let a{i} = x\n" for i in range(32))
+        reject("aliases", chain(12, double=True).replace("    return x", aliases + "    return x"),
+               "expression expansion limit")
         reject("visibility", NY, "private to module", """module outside
 import terrain::{build_cost}
 import nil.std.hive
