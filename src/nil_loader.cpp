@@ -1583,15 +1583,18 @@ nil_fault_analysis analyze_fault_body(const nil_function &function,
                    : state.stack[start] != "#typed:array<" + contract.element + ">")
           fail("array intrinsic requires its exact proven array or integer size operand", pc);
         (void)checked_array_element("#typed:array<" + contract.element + ">");
-        const bool fill = contract.operation == array_intrinsic_operation::try_fill_range;
+        const bool fill = is_array_fill(contract.operation);
         const bool set = contract.operation == array_intrinsic_operation::set;
         if (create || set || fill)
           check_array_value(contract.element, state.stack.back());
-        if ((contract.operation == array_intrinsic_operation::get || set || fill) &&
-            !integer_category(state.stack[start + 1]))
+        if (fill) {
+          for (std::size_t i = 1; i + 1 < contract.argument_count; ++i)
+            if (!integer_category(state.stack[start + i]))
+              fail(std::string(array_fill_dimension(contract.operation, i)) + " requires an integer", pc);
+        } else if ((contract.operation == array_intrinsic_operation::get || set) &&
+                   !integer_category(state.stack[start + 1])) {
           fail("array index requires an integer", pc);
-        if (fill && !integer_category(state.stack[start + 2]))
-          fail("array fill count requires an integer", pc);
+        }
         pop(contract.argument_count);
         if (contract.result != "void") state.stack.push_back(stack_type(contract.result, module));
         break;

@@ -10,7 +10,22 @@
 
 namespace ny {
 
-enum class array_intrinsic_operation { create, get, set, length, try_fill_range };
+enum class array_intrinsic_operation { create, get, set, length, try_fill_range, try_fill_rows };
+
+inline bool is_array_fill(array_intrinsic_operation op) {
+  return op == array_intrinsic_operation::try_fill_range ||
+         op == array_intrinsic_operation::try_fill_rows;
+}
+
+// The first and last arguments are the array and the item. Between them
+// come the signed i32 offset and either a count or a row layout.
+inline const char *array_fill_dimension(array_intrinsic_operation op, std::size_t index) {
+  if (index == 1) return "array index";
+  if (op == array_intrinsic_operation::try_fill_range) return "array fill count";
+  if (index == 2) return "array fill width";
+  if (index == 3) return "array fill rows";
+  return "array fill stride";
+}
 
 inline std::string canonical_array_scalar(std::string type) {
   type.erase(std::remove_if(type.begin(), type.end(), [](unsigned char ch) {
@@ -107,7 +122,7 @@ inline bool is_array_intrinsic(const std::string &name) {
          name == "array.get_u8" || name == "array.get_f32" ||
          name == "array.set" || name == "array.set_u8" ||
          name == "array.set_f32" || name == "array.length" ||
-         name == "array.try_fill_range";
+         name == "array.try_fill_range" || name == "array.try_fill_rows";
 }
 
 struct array_intrinsic_contract {
@@ -141,14 +156,16 @@ inline array_intrinsic_contract parse_array_intrinsic(
       : name.rfind("array.get", 0) == 0 ? array_intrinsic_operation::get
       : name.rfind("array.set", 0) == 0 ? array_intrinsic_operation::set
       : name == "array.try_fill_range" ? array_intrinsic_operation::try_fill_range
+      : name == "array.try_fill_rows" ? array_intrinsic_operation::try_fill_rows
       : array_intrinsic_operation::length;
   const std::size_t count = operation == array_intrinsic_operation::length ? 1
       : operation == array_intrinsic_operation::try_fill_range ? 4
+      : operation == array_intrinsic_operation::try_fill_rows ? 6
       : operation == array_intrinsic_operation::set ? 3 : 2;
   const std::string result = operation == array_intrinsic_operation::create
       ? "array<" + element + ">"
       : operation == array_intrinsic_operation::get ? element
-      : operation == array_intrinsic_operation::try_fill_range ? "bool"
+      : is_array_fill(operation) ? "bool"
       : operation == array_intrinsic_operation::length ? "i32" : "void";
   auto encoded_result = canonical_array_type(operands[3]);
   if (encoded_result == "array<string>" || encoded_result == "array<str>")

@@ -2146,16 +2146,22 @@ std::int32_t nyrt_array_set(void *value, std::uint32_t expected_kind,
 std::int32_t nyrt_array_try_fill_range(void *value, std::uint32_t expected_kind,
                                        std::int64_t offset, std::int64_t count,
                                        std::uint64_t item) noexcept {
+  return nyrt_array_try_fill_rows(value, expected_kind, offset, count, 1, count, item);
+}
+
+std::int32_t nyrt_array_try_fill_rows(void *value, std::uint32_t expected_kind,
+                                      std::int64_t offset, std::int64_t width,
+                                      std::int64_t rows, std::int64_t stride,
+                                      std::uint64_t item) noexcept {
   auto *array = checked_array(value, expected_kind);
   if (!array)
     return 0;
   validate_array_item(*array, item);
-  if (!ny::valid_array_window(array->length, offset, count))
-    return 0;
-  const auto first = static_cast<std::uint64_t>(offset);
-  for (std::uint64_t i = 0; i < static_cast<std::uint64_t>(count); ++i)
-    store_value(*array, first + i, item);
-  return 1;
+  return ny::try_fill_array_rows(array->length, offset, width, rows, stride,
+      [&](std::uint64_t start, std::uint64_t count) {
+        for (std::uint64_t i = 0; i < count; ++i)
+          store_value(*array, start + i, item);
+      });
 }
 
 std::int32_t nyrt_array_push(void *value, std::uint32_t expected_kind,
