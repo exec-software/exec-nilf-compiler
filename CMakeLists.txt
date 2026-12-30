@@ -30,6 +30,7 @@ set(NILCOMPILER_CORE_SOURCES
     src/default_analyzer.cpp
     src/lexer.cpp
     src/annotation_arguments.cpp
+    src/authoring.cpp
     src/parser.cpp
     src/pattern_syntax.cpp
     # Matrix front end: a second surface over the same AST, type checker and
@@ -389,6 +390,24 @@ if(BUILD_TESTING)
                 --interpreter $<TARGET_FILE:nilinterpreter>
                 --llvm "${NIL_ENABLE_LLVM}")
         set_tests_properties(nil.scratchpad PROPERTIES LABELS "ny;matrix;routes" TIMEOUT 180)
+        set(authoring_tools --compiler $<TARGET_FILE:nilcompiler>
+            --interpreter $<TARGET_FILE:nilinterpreter>)
+        foreach(feature IN ITEMS local_closures authoring)
+            string(REPLACE "_" "-" test_name "${feature}")
+            add_test(NAME nil.${test_name}
+                COMMAND "${Python3_EXECUTABLE}" -I -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/${feature}.py"
+                    ${authoring_tools} --llvm "${NIL_ENABLE_LLVM}"
+                    --hive-root "${CMAKE_CURRENT_SOURCE_DIR}/../hive")
+            set_tests_properties(nil.${test_name} PROPERTIES LABELS "ny;matrix;hive;routes" TIMEOUT 180)
+        endforeach()
+        add_test(NAME nil.record-operators
+            COMMAND "${Python3_EXECUTABLE}" -I -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/record_operators.py"
+                ${authoring_tools} --nilstd "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src"
+                $<$<BOOL:${NIL_ENABLE_LLVM}>:--native>
+            COMMAND_EXPAND_LISTS)
+        set_tests_properties(nil.record-operators PROPERTIES LABELS "ny;matrix;hive;routes" TIMEOUT 180)
         add_test(NAME matrix.expression-joins
             COMMAND "${Python3_EXECUTABLE}" -I -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/expression_joins.py"

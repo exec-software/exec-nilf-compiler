@@ -4,6 +4,8 @@
  * See the LICENSE file in the project root for license terms.
  */
 #include "type_checker.hpp"
+#include "authoring.hpp"
+#include "expression_rewriter.hpp"
 #include "definite_assignment.hpp"
 #include "diagnostics.hpp"
 #include "dynamic_type.hpp"
@@ -632,6 +634,9 @@ bool type_checker::check(ast_program &program, proof_record *record,
   // must never be remembered process-wide or across reused checker instances.
   *this = type_checker(collect_semantics_, completion_request_, signature_request_);
   features_ = features;
+  if (lower_authoring(program, [&](int line, const std::string &message) {
+        add_error(line, message);
+      })) requires_feature_check_ = true;
   // Check the declarations before any early diagnostic can stop the normal
   // passes. Diagnostic recovery must never emit an unchecked specialization.
   for (const auto &decl : program.declarations) {
@@ -664,6 +669,34 @@ bool type_checker::check(ast_program &program, proof_record *record,
   diagnostic_source_file_.clear();
   if (record) *record = {};
   program.accept(*this);
+  // Replace the actual owning slots before assignment, ownership, effects,
+  // proofs and the backends traverse this program. A nested operator is
+  // reached through its parent's new call arguments.
+  if (!operator_calls_.empty()) {
+    // A parent binding or argument may have proved a conversion after
+    // visiting its operator. Move both that proof and its failure cleanup
+    // to the call before releasing the old expression.
+    const auto replacement = [&](ast_expr *value) -> std::shared_ptr<ast_call_expr> {
+      if (value->kind != ast_node_kind::binary_expr_node) return {};
+      const auto found = operator_calls_.find(static_cast<ast_binary_expr *>(value));
+      return found == operator_calls_.end() ? nullptr : found->second;
+    };
+    for (auto *tracked : {&checked_class_conversions_, &checked_scalar_conversions_,
+                          &checked_any_boxes_})
+      for (auto *&value : *tracked)
+        if (auto call = replacement(value)) value = call.get();
+    rewrite_expressions(program, [&](ast_expr_ptr &expression) {
+      if (auto call = replacement(expression.get())) {
+        call->checked_class_upcast = expression->checked_class_upcast;
+        call->checked_scalar_destination = expression->checked_scalar_destination;
+        call->checked_any_box_type = expression->checked_any_box_type;
+        call->rejected_dynamic_operation = expression->rejected_dynamic_operation;
+        call->rejected_tuple_operation = expression->rejected_tuple_operation;
+        expression = std::move(call);
+      }
+    });
+    operator_calls_.clear();
+  }
   validate_scalar_text_calls();
   for (const auto &diagnostic : detail::check_definite_assignment(program, assignment_patterns_))
     diagnostics_.push_back({diagnostic.line, diagnostic.message,
@@ -2829,6 +2862,60 @@ void type_checker::bind_pattern_to_type(ast_pattern &pattern,
   }
 }
 
+// The left record owns its operators. A second module cannot change the
+// meaning of arithmetic between existing types by adding a competing import.
+static const std::map<std::string, token_kind> record_operator_tokens = {
+    {"+", token_kind::plus}, {"-", token_kind::minus}, {"*", token_kind::star},
+    {"/", token_kind::slash}, {"%", token_kind::percent}};
+
+void type_checker::register_record_operator(const ast_function_decl &function) {
+  bool seen = false;
+  for (const auto &annotation : function.annotations) {
+    if (!annotation.has_name("operator")) continue;
+    const auto reject = [&](const std::string &message) {
+      requires_feature_check_ = true;
+      add_error(annotation.line ? annotation.line : function.line, message);
+    };
+    if (seen) return reject("A function may declare only one @operator");
+    seen = true;
+    const auto &arguments = annotation.typed_arguments;
+    if (!arguments || arguments->size() != 1 || arguments->front().name ||
+        arguments->front().kind != "text" ||
+        !record_operator_tokens.count(arguments->front().value))
+      return reject("@operator requires one text argument naming +, -, *, / or %");
+    if (!function.body || function.name == "main" || !function.generic_params.empty() ||
+        function.params.size() != 2 || !function.return_type ||
+        std::any_of(function.annotations.begin(), function.annotations.end(), [](const auto &a) {
+          return a.has_name("intrinsic") || a.has_name("interop") ||
+                 a.has_name("extern") || a.has_name("nil_import");
+        }) ||
+        std::any_of(function.params.begin(), function.params.end(), [](const ast_param &p) {
+          return !p.type_name || p.is_ref || p.is_variadic || p.default_value;
+        }))
+      return reject("@operator requires a concrete free function with two required "
+                    "by-value parameters and an explicit result");
+    const auto &left = *function.params[0].type_name;
+    const auto &right = *function.params[1].type_name;
+    const auto record = [&](const std::string &type) -> const symbol * {
+      const auto *owner = symbols_.lookup_type(type);
+      return owner && owner->defining_node && owner->generic_params.empty() &&
+          owner->defining_node->kind == ast_node_kind::struct_decl_node ? owner : nullptr;
+    };
+    const auto *owner = record(left);
+    if (!owner || owner->module != current_module_)
+      return reject("@operator requires a non-generic left record declared in the same module");
+    const auto supported = [&](const std::string &type) {
+      return record(type) || promoted_scalar_join(type, type).has_value();
+    };
+    if (!supported(right) || !supported(*function.return_type))
+      return reject("@operator requires a concrete record or numeric right operand and result");
+    const auto &spelling = arguments->front().value;
+    const auto key = operator_key{record_operator_tokens.at(spelling), left, right};
+    if (!record_operators_.emplace(key, &function).second)
+      return reject("Duplicate @operator '" + spelling + "' for '" + left + "' and '" + right + "'");
+  }
+}
+
 void type_checker::check_test_target(const ast_decl &declaration) {
   for (const auto &annotation : declaration.annotations) {
     if (annotation.has_name("test") &&
@@ -2905,6 +2992,20 @@ void type_checker::visit(ast_program &p) {
   for (const auto &declaration : p.declarations) if (declaration) {
     diagnostic_source_scope source_scope(diagnostic_source_file_, declaration->source_file);
     check_test_target(*declaration);
+    const auto reject_operator = [&](const ast_decl &node) {
+      for (const auto &annotation : node.annotations) if (annotation.has_name("operator")) {
+        requires_feature_check_ = true;
+        add_error(annotation.line ? annotation.line : node.line,
+                  "@operator requires a free function declaration");
+      }
+    };
+    if (declaration->kind != ast_node_kind::function_decl_node) reject_operator(*declaration);
+    if (auto *impl = dynamic_cast<ast_impl_decl *>(declaration.get()))
+      for (const auto &method : impl->methods) reject_operator(*method);
+    if (auto *trait = dynamic_cast<ast_trait_decl *>(declaration.get()))
+      for (const auto &method : trait->methods) reject_operator(*method);
+    if (auto *cls = dynamic_cast<ast_class_decl *>(declaration.get()))
+      for (const auto &method : cls->methods) reject_operator(*method);
   }
   // A value/function cannot replace a nominal type's symbol. Otherwise
   // module-member preregistration can erase a record's fields before any body
@@ -3284,6 +3385,7 @@ void type_checker::visit(ast_program &p) {
           if (param.type_name == "array<i64>") has_array_contracts_ = true;
       }
       refresh_callable(function, function.name, true);
+      register_record_operator(function);
     } else if (decl->kind == ast_node_kind::impl_decl_node) {
       auto &impl = static_cast<ast_impl_decl &>(*decl);
       const auto target = parse_generic_type_string(impl.target_type);
@@ -6003,7 +6105,9 @@ static callable_parameter_contract callable_parameters(
   return result;
 }
 
-void type_checker::visit(ast_call_expr &e) {
+void type_checker::visit(ast_call_expr &e) { check_call(e, nullptr); }
+
+void type_checker::check_call(ast_call_expr &e, const std::vector<type_info> *checked_operands) {
   e.checked_preconditions = false;
   if (e.matrix_counted_range) {
     // The parser supplies the counted repeat's bounds. The generated range
@@ -6190,6 +6294,13 @@ void type_checker::visit(ast_call_expr &e) {
   };
   std::size_t source_argument_index = 0;
   for (auto &arg : e.args) {
+    // Operator resolution already visited both operands in source order.
+    // Rechecking nested expressions would repeat diagnostics and effects,
+    // and make a long left-associated chain exponentially expensive.
+    if (checked_operands) {
+      arg_types.push_back(checked_operands->at(source_argument_index++));
+      continue;
+    }
     // Fresh array literals can be heterogeneous only when their destination
     // explicitly supplies array<anything>. Existing arrays remain invariant.
     if (arg && arg->kind == ast_node_kind::array_literal_expr_node && source_signature) {
@@ -7806,6 +7917,72 @@ void type_checker::visit(ast_binary_expr &e) {
     if (is_comparison) {
       last_expr_type_ = type_bool;
       e.inferred_type = "bool";
+      return;
+    }
+  }
+
+  if (arithmetic) {
+    const auto record_owner = [&](const type_info &type) -> const symbol * {
+      const auto *owner = symbols_.lookup_type(parse_generic_type_string(type.name).base_name);
+      return owner && owner->defining_node &&
+          owner->defining_node->kind == ast_node_kind::struct_decl_node ? owner : nullptr;
+    };
+    const auto *owner = record_owner(left_type);
+    if (owner || record_owner(right_type)) {
+      // Never fall back to machine arithmetic on record handles, including
+      // during diagnostic recovery under --no-typecheck.
+      requires_feature_check_ = true;
+      const auto op = e.op == token_kind::mod_kw ? token_kind::percent : e.op;
+      const auto found = record_operators_.find({op, left_type.name, right_type.name});
+      const auto *function = found == record_operators_.end() ? nullptr : found->second;
+      const auto visible = [&] {
+        if (!owner || !function) return false;
+        const auto &target = function_declaration_names_.at(function);
+        const auto *binding = symbols_.lookup(target);
+        const std::string module = current_module_.value_or("");
+        if (!binding || binding->defining_node != function || !is_symbol_visible(binding, module))
+          return false;
+        if (owner->module == current_module_) return true;
+        const auto scope = global_imports_.find(module);
+        if (scope == global_imports_.end()) return false;
+        for (const auto *edge : scope->second) {
+          if (!edge->names.empty() &&
+              std::find(edge->names.begin(), edge->names.end(), function->name) == edge->names.end())
+            continue;
+          if (export_target(edge->module_path + "::" + function->name) == target) return true;
+        }
+        return false;
+      };
+      if (!visible()) {
+        const auto spelling = std::find_if(record_operator_tokens.begin(), record_operator_tokens.end(),
+            [&](const auto &entry) { return entry.second == op; });
+        add_error(e.line, "No visible @operator '" + spelling->first + "' for '" +
+                          left_type.name + "' and '" + right_type.name + "'");
+        last_expr_type_ = type_unknown;
+        e.inferred_type = last_expr_type_->name;
+        return;
+      }
+      // A shared expression can be revisited, for example through a default
+      // argument. Keep its original proof and conversion pointers alive.
+      if (const auto previous = operator_calls_.find(&e); previous != operator_calls_.end()) {
+        last_expr_type_ = resolve_type(previous->second->inferred_type.value_or("<unknown>"));
+        e.inferred_type = last_expr_type_->name;
+        return;
+      }
+      const auto &target = function_declaration_names_.at(function);
+      auto id = std::make_shared<ast_identifier_expr>(target, e.line);
+      auto call = std::make_shared<ast_call_expr>(id, std::vector<ast_expr_ptr>{e.left, e.right},
+                                                 std::vector<std::string>{}, e.line);
+      id->source_file = call->source_file = e.source_file;
+      const std::vector<type_info> operands{left_type, right_type};
+      check_call(*call, &operands);
+      if (id->resolved_function_name != target) {
+        add_error(e.line, "Cannot resolve @operator function '" + target + "' in this scope");
+        last_expr_type_ = type_unknown;
+      } else {
+        operator_calls_[&e] = std::move(call);
+      }
+      e.inferred_type = last_expr_type_.value_or(type_unknown).name;
       return;
     }
   }

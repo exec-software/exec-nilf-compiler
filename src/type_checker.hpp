@@ -247,6 +247,12 @@ private:
       imports_; // importer -> {local_name -> entry}
   std::map<std::string, const ast_variable_decl *> global_declarations_;
   std::map<const ast_function_decl *, std::string> function_declaration_names_;
+  // Resolve by exact nominal types after canonicalizing function signatures.
+  using operator_key = std::tuple<token_kind, std::string, std::string>;
+  std::map<operator_key, const ast_function_decl *> record_operators_;
+  std::map<const ast_binary_expr *, std::shared_ptr<ast_call_expr>> operator_calls_;
+  void register_record_operator(const ast_function_decl &function);
+  void check_call(ast_call_expr &call, const std::vector<type_info> *checked_operands);
   std::map<std::string, std::vector<const ast_import_decl *>> global_imports_;
   std::map<std::string, std::map<std::string, std::string>> global_namespace_aliases_;
   // The original declaration owns all storage, signatures and specializations.

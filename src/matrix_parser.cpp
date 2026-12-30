@@ -1439,7 +1439,8 @@ std::vector<ny::ast_annotation> parser::parse_annotations() {
       annotation.name.replace(at, 1, "::");
     for (const auto *builtin : {"intrinsic", "interop", "inline", "test", "if_test_mode",
                                 "ai_context", "doc", "category", "performance", "deprecated",
-                                "generate", "property", "example", "integration", "suite", "effects"}) {
+                                "generate", "property", "example", "integration", "suite", "effects",
+                                "decorate", "signature", "operator"}) {
       if (fold_key(annotation.name) == fold_key(builtin)) { annotation.name = builtin; break; }
     }
     const auto parsed_name = ny::parse_annotation_arguments("scope::" + annotation.name);
