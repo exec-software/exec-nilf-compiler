@@ -3122,6 +3122,51 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
             {StructInitializationAction::use, value, {}, operation});
     };
 
+    const auto checked_range = [&](llvm::Value *value, std::int64_t minimum,
+                                   const char *diagnostic) {
+      auto *valid = impl_->builder->CreateAnd(
+          impl_->builder->CreateICmpSGE(value, llvm::ConstantInt::get(
+              ctx, llvm::APInt(64, minimum, true))),
+          impl_->builder->CreateICmpSLE(value, llvm::ConstantInt::get(
+              ctx, llvm::APInt(64, std::numeric_limits<std::int32_t>::max()))));
+      auto *success = llvm::BasicBlock::Create(ctx, "array.range.valid",
+                                                impl_->current_function);
+      auto *failure = llvm::BasicBlock::Create(ctx, "array.range.invalid",
+                                                impl_->current_function);
+      impl_->builder->CreateCondBr(valid, success, failure);
+      impl_->builder->SetInsertPoint(failure);
+      auto *message = impl_->builder->CreateGlobalString(
+          std::string("NIL native runtime error: ") + diagnostic + "\n");
+      impl_->builder->CreateCall(get_runtime_failure_function(), {message});
+      impl_->builder->CreateUnreachable();
+      impl_->builder->SetInsertPoint(success);
+    };
+
+    // An annotated wrapper and a typed INTEROP_CALL share the same storage,
+    // descriptor and i32 checks. Only an invalid window yields false.
+    const auto emit_try_fill_range = [&](const std::string &element, llvm::Value *array,
+                                         llvm::Value *offset, llvm::Value *count,
+                                         llvm::Value *item) -> llvm::Value * {
+      const auto kind = native_array_kind_for_element(mod, element);
+      if (!kind || !offset || !count) return nullptr;
+      require_typed_array(array, element);
+      checked_range(offset, std::numeric_limits<std::int32_t>::min(),
+                    "array index is outside the i32 range");
+      checked_range(count, std::numeric_limits<std::int32_t>::min(),
+                    "array fill count is outside the i32 range");
+      require_initialized_struct(item, "array.try_fill_range");
+      auto *value = native_storage_word(item, element, "array.try_fill_range");
+      if (!value) return nullptr;
+      auto *i32 = llvm::Type::getInt32Ty(ctx);
+      auto *word = llvm::Type::getInt64Ty(ctx);
+      auto *type = llvm::FunctionType::get(i32,
+          {llvm::PointerType::getUnqual(ctx), i32, word, word, word}, false);
+      auto runtime = impl_->module->getOrInsertFunction("nyrt_array_try_fill_range", type);
+      auto *status = impl_->builder->CreateCall(runtime,
+          {array, llvm::ConstantInt::get(i32, *kind), offset, count, value});
+      return impl_->builder->CreateZExt(status, word, "ny.array.filled");
+    };
+
     // Lower parameters to local variables
     size_t arg_idx = 0;
     for (auto &arg : impl_->current_function->args()) {
@@ -4463,6 +4508,29 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           impl_->builder->CreateRet(value);
           annotation_handled = true;
         }
+      } else if (dispatch_name == "@intrinsic" && dispatch_provider == "array.try_fill_range") {
+        auto *function = impl_->current_function;
+        const auto element = fn.params.size() == 4
+            ? native_generic_argument(nil_parameter_type(fn.params[0]), "array") : std::nullopt;
+        if (!element || function->arg_size() != 4 ||
+            !native_array_kind_for_element(mod, *element) ||
+            !function->getArg(0)->getType()->isPointerTy() ||
+            normalize_nil_type(nil_parameter_type(fn.params[1])) != "i32" ||
+            normalize_nil_type(nil_parameter_type(fn.params[2])) != "i32" ||
+            nil_parameter_type(fn.params[3]).empty() ||
+            canonical_array_type(nil_parameter_type(fn.params[3])) != canonical_array_type(*element) ||
+            normalize_nil_type(fn.return_type) != "bool" ||
+            !function->getReturnType()->isIntegerTy(64)) {
+          std::cerr << "[NativeCodegen] array.try_fill_range intrinsic '" << fn.name
+                    << "' requires (array<T>, i32, i32, T) -> bool\n";
+          return false;
+        }
+        auto *status = emit_try_fill_range(*element, function->getArg(0),
+            impl_->coerceToI64(function->getArg(1)), impl_->coerceToI64(function->getArg(2)),
+            function->getArg(3));
+        if (!status) return false;
+        impl_->builder->CreateRet(status);
+        annotation_handled = true;
       } else if (ann.find("@intrinsic(\"array.set\")") != std::string::npos ||
                  ann.find("@intrinsic(\"array.set_u8\")") !=
                      std::string::npos ||
@@ -7886,25 +7954,6 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
               }
               return impl_->coerceToI64(value);
             };
-            const auto checked_range = [&](llvm::Value *value, std::int64_t minimum,
-                                           const char *diagnostic) {
-              auto *valid = impl_->builder->CreateAnd(
-                  impl_->builder->CreateICmpSGE(value, llvm::ConstantInt::get(
-                      ctx, llvm::APInt(64, minimum, true))),
-                  impl_->builder->CreateICmpSLE(value, llvm::ConstantInt::get(
-                      ctx, llvm::APInt(64, std::numeric_limits<std::int32_t>::max()))));
-              auto *success = llvm::BasicBlock::Create(ctx, "array.range.valid",
-                                                        impl_->current_function);
-              auto *failure = llvm::BasicBlock::Create(ctx, "array.range.invalid",
-                                                        impl_->current_function);
-              impl_->builder->CreateCondBr(valid, success, failure);
-              impl_->builder->SetInsertPoint(failure);
-              auto *message = impl_->builder->CreateGlobalString(
-                  std::string("NIL native runtime error: ") + diagnostic + "\n");
-              impl_->builder->CreateCall(get_runtime_failure_function(), {message});
-              impl_->builder->CreateUnreachable();
-              impl_->builder->SetInsertPoint(success);
-            };
             auto *kind_value = llvm::ConstantInt::get(ctx, llvm::APInt(32, *kind));
             auto *word_type = llvm::Type::getInt64Ty(ctx);
             auto *pointer_type = llvm::PointerType::getUnqual(ctx);
@@ -7933,6 +7982,13 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
                                                 "array<" + contract.element + ">")) {
               std::cerr << "[NativeCodegen] array intrinsic requires a matching typed array handle\n";
               return false;
+            }
+            if (contract.operation == array_intrinsic_operation::try_fill_range) {
+              auto *status = emit_try_fill_range(contract.element, array, integer_argument(1),
+                                                integer_argument(2), arguments[3]);
+              if (!status) return false;
+              impl_->pushValue(status, contract.result);
+              break;
             }
             require_typed_array(array, contract.element);
             if (contract.operation == array_intrinsic_operation::length) {
@@ -10283,6 +10339,7 @@ int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {
   expose_runtime_symbol("nyrt_array_reserve", &nyrt_array_reserve);
   expose_runtime_symbol("nyrt_array_get", &nyrt_array_get);
   expose_runtime_symbol("nyrt_array_set", &nyrt_array_set);
+  expose_runtime_symbol("nyrt_array_try_fill_range", &nyrt_array_try_fill_range);
   expose_runtime_symbol("nyrt_array_push", &nyrt_array_push);
   expose_runtime_symbol("nyrt_buffer_new", &nyrt_buffer_new);
   expose_runtime_symbol("nyrt_buffer_free", &nyrt_buffer_free);

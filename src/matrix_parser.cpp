@@ -1689,16 +1689,15 @@ std::shared_ptr<ny::ast_decl> parser::parse_declaration() {
   bool intrinsic_backed = false;
   for (const auto &annotation : annotations)
     if (annotation.name == "intrinsic") intrinsic_backed = true;
-  if (intrinsic_backed)
-    return named(finish_intrinsic(is_public, line, name, std::move(annotations)), name_token);
-
-  auto paragraph = parse_paragraph(is_public, line, name);
+  auto paragraph = intrinsic_backed
+      ? finish_intrinsic(is_public, line, name, std::move(annotations))
+      : parse_paragraph(is_public, line, name);
   if (paragraph) {
-    paragraph->annotations = std::move(annotations);
-    if (!generics.empty()) {
-      auto *fn = static_cast<ny::ast_function_decl *>(paragraph.get());
-      fn->generic_params = std::move(generics);
-    }
+    if (!intrinsic_backed)
+      paragraph->annotations = std::move(annotations);
+    // Bodyless runtime declarations specialize just like ordinary paragraphs.
+    if (!generics.empty())
+      static_cast<ny::ast_function_decl &>(*paragraph).generic_params = std::move(generics);
   }
   return named(paragraph, name_token);
 }

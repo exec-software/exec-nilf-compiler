@@ -10,7 +10,7 @@
 
 namespace ny {
 
-enum class array_intrinsic_operation { create, get, set, length };
+enum class array_intrinsic_operation { create, get, set, length, try_fill_range };
 
 inline std::string canonical_array_scalar(std::string type) {
   type.erase(std::remove_if(type.begin(), type.end(), [](unsigned char ch) {
@@ -106,7 +106,8 @@ inline bool is_array_intrinsic(const std::string &name) {
          name == "array.new_f32" || name == "array.get" ||
          name == "array.get_u8" || name == "array.get_f32" ||
          name == "array.set" || name == "array.set_u8" ||
-         name == "array.set_f32" || name == "array.length";
+         name == "array.set_f32" || name == "array.length" ||
+         name == "array.try_fill_range";
 }
 
 struct array_intrinsic_contract {
@@ -139,12 +140,15 @@ inline array_intrinsic_contract parse_array_intrinsic(
       ? array_intrinsic_operation::create
       : name.rfind("array.get", 0) == 0 ? array_intrinsic_operation::get
       : name.rfind("array.set", 0) == 0 ? array_intrinsic_operation::set
+      : name == "array.try_fill_range" ? array_intrinsic_operation::try_fill_range
       : array_intrinsic_operation::length;
   const std::size_t count = operation == array_intrinsic_operation::length ? 1
+      : operation == array_intrinsic_operation::try_fill_range ? 4
       : operation == array_intrinsic_operation::set ? 3 : 2;
   const std::string result = operation == array_intrinsic_operation::create
       ? "array<" + element + ">"
       : operation == array_intrinsic_operation::get ? element
+      : operation == array_intrinsic_operation::try_fill_range ? "bool"
       : operation == array_intrinsic_operation::length ? "i32" : "void";
   auto encoded_result = canonical_array_type(operands[3]);
   if (encoded_result == "array<string>" || encoded_result == "array<str>")
