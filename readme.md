@@ -90,3 +90,6 @@ update the framework pin in a separate review.
 Use [kernel builders](docs/design/NIL-0271-kernel-builders.md) to call an
 integer function normally and build an editable Hivemind graph from the
 same body. The guide includes Ny, Matrix and Hivemind examples.
+[Compose kernels](docs/design/NIL-0274-composed-kernels.md) to reuse
+a calculation inside one self-contained graph. Each positional argument
+is evaluated once and shared across its uses.
