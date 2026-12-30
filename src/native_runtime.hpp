@@ -340,6 +340,11 @@ std::int32_t nyrt_array_set(void *array, std::uint32_t expected_kind,
 std::int32_t nyrt_array_try_fill_range(void *array, std::uint32_t expected_kind,
                                        std::int64_t offset, std::int64_t count,
                                        std::uint64_t item) noexcept;
+// Stride is the distance in elements between starts of non-overlapping rows.
+std::int32_t nyrt_array_try_fill_rows(void *array, std::uint32_t expected_kind,
+                                      std::int64_t offset, std::int64_t width,
+                                      std::int64_t rows, std::int64_t stride,
+                                      std::uint64_t item) noexcept;
 std::int32_t nyrt_array_push(void *array, std::uint32_t expected_kind,
                              std::uint64_t value) noexcept;
 

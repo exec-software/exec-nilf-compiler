@@ -1738,12 +1738,10 @@ public:
       expected = {"i32", contract.element};
     else {
       expected = {"array<" + contract.element + ">"};
-      if (contract.operation != array_intrinsic_operation::length)
-        expected.push_back("i32");
-      if (contract.operation == array_intrinsic_operation::try_fill_range)
-        expected.push_back("i32");
-      if (contract.operation == array_intrinsic_operation::set ||
-          contract.operation == array_intrinsic_operation::try_fill_range)
+      const bool stores = contract.operation == array_intrinsic_operation::set ||
+                          is_array_fill(contract.operation);
+      expected.resize(contract.argument_count - (stores ? 1 : 0), "i32");
+      if (stores)
         expected.push_back(contract.element);
     }
     if (declaration.params.size() != expected.size())

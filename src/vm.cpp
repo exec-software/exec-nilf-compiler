@@ -3906,20 +3906,28 @@ void VM::executeInstruction(const Instruction &instr) {
       if (index < std::numeric_limits<std::int32_t>::min() ||
           index > std::numeric_limits<std::int32_t>::max())
         throw std::runtime_error("array index is outside the i32 range");
-      if (contract.operation == array_intrinsic_operation::try_fill_range) {
-        const auto count = integer(2);
-        if (count < std::numeric_limits<std::int32_t>::min() ||
-            count > std::numeric_limits<std::int32_t>::max())
-          throw std::runtime_error("array fill count is outside the i32 range");
-        const auto value = canonical_pointer_value(block, args[3], fn_name);
-        const bool valid = valid_array_window(block.array_size(), index, count);
-        if (valid && count != 0) {
-          if (block.compact_bytes())
-            std::fill_n(block.byte_data.begin() + index, count,
-                        static_cast<char>(std::get<std::int64_t>(value)));
-          else
-            std::fill_n(block.data.begin() + index, count, value);
-        }
+      if (is_array_fill(contract.operation)) {
+        const auto dimension = [&](std::size_t i) {
+          const auto n = integer(i);
+          if (n < std::numeric_limits<std::int32_t>::min() ||
+              n > std::numeric_limits<std::int32_t>::max())
+            throw std::runtime_error(std::string(array_fill_dimension(contract.operation, i)) +
+                                     " is outside the i32 range");
+          return n;
+        };
+        const bool range = contract.operation == array_intrinsic_operation::try_fill_range;
+        const auto width = dimension(2);
+        const auto rows = range ? 1 : dimension(3);
+        const auto stride = range ? width : dimension(4);
+        const auto value = canonical_pointer_value(block, args.back(), fn_name);
+        const bool valid = try_fill_array_rows(block.array_size(), index, width, rows, stride,
+            [&](std::size_t start, std::size_t count) {
+              if (block.compact_bytes())
+                std::fill_n(block.byte_data.begin() + start, count,
+                            static_cast<char>(std::get<std::int64_t>(value)));
+              else
+                std::fill_n(block.data.begin() + start, count, value);
+            });
         pushStack(static_cast<std::int64_t>(valid));
         return;
       }
