@@ -26,7 +26,7 @@ hosted Ny programs. The same function is available to Matrix. It
 uses the steady clock in the VM, LLVM JIT and linked native programs.
 Link with the matching hosted runtime. For Unix timestamps use `now()`.
 
-In test builds, pair `@test` with [`@generate`](docs/design/NIL-0295-generated-tests.md)
+In test builds, pair `@test` with [`@generate`](docs/design/NIL-0301-generated-tests.md)
 to run a function over bounded integer inputs. `nilcompiler --test-list`
 reports the bounds. `niltest` runs, reduces and replays examples. Use
 [`--test-clock-ms`](docs/design/NIL-0296-test-clock.md) with `--test`
