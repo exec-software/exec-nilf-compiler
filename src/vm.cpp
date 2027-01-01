@@ -9,6 +9,7 @@
 #include "codegen.hpp"
 #include "nil_import.hpp"
 #include "builtin_call.hpp"
+#include "image_bgr24.hpp"
 #include "array_intrinsic.hpp"
 #include "array_window.hpp"
 #include "binary32.hpp"
@@ -8217,6 +8218,33 @@ void VM::executeInstruction(const Instruction &instr) {
         return;
       }
       push_ok_str(contents);
+      return;
+    }
+    if (lib_name == "intrinsic" && fn_name == bgr24::name) {
+      if (!bgr24::valid_call(instr.args))
+        throw std::runtime_error(bgr24::invalid_call);
+      const auto array = [&](std::size_t i, const char *element) -> HeapBlock & {
+        const auto *handle = std::get_if<ArrayHandle>(&args[i]);
+        const auto found = handle ? heap_.find(handle->address) : heap_.end();
+        if (found == heap_.end() || !found->second.is_array() ||
+            canonical_array_type(found->second.element_type) != element)
+          throw std::runtime_error(fn_name + " requires " + bgr24::parameters[i]);
+        return found->second;
+      };
+      const auto integer = [&](std::size_t i) {
+        const auto *n = std::get_if<std::int64_t>(&args[i]);
+        if (!n || *n < std::numeric_limits<std::int32_t>::min() ||
+            *n > std::numeric_limits<std::int32_t>::max())
+          throw std::runtime_error(fn_name + " requires signed i32 dimensions and offset");
+        return *n;
+      };
+      const auto &source = array(0, "i32");
+      auto &destination = array(4, "u8");
+      const bool ok = bgr24::pack(source.array_size(), integer(1), integer(2), integer(3),
+          destination.array_size(), integer(5),
+          [&](std::size_t i) { return std::get<std::int64_t>(source.data[i]); },
+          [&](std::size_t i, std::uint8_t b) { destination.array_set(i, std::int64_t{b}); });
+      pushStack(std::int64_t{ok});
       return;
     }
     if (fn_name == "image.qr_png_available" && lib_name == "intrinsic") {

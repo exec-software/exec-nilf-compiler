@@ -5,6 +5,7 @@
  */
 #include "codegen.hpp"
 #include "nil_import.hpp"
+#include "image_bgr24.hpp"
 #include "array_intrinsic.hpp"
 #include "binding_reference.hpp"
 #include "checked_conversion_intrinsic.hpp"
@@ -1700,6 +1701,20 @@ public:
                             const std::string &name,
                             const std::vector<std::string> &type_arguments,
                             std::size_t argument_count, int line) {
+    if (name == bgr24::name) {
+      bool valid = type_arguments.empty() && declaration.generic_params.empty() &&
+          argument_count == bgr24::parameters.size() && declaration.params.size() == argument_count &&
+          canonical_nil_type_name(declaration.return_type.value_or("void")) == "bool";
+      for (std::size_t i = 0; valid && i < argument_count; ++i)
+        valid = canonical_nil_type_name(declaration.params[i].type_name.value_or("")) ==
+                bgr24::parameters[i];
+      if (!valid)
+        cg_.reject_codegen_construct(line, "invalid image.try_pack_bgr24 declaration",
+            "Expected (array<i32>, i32, i32, i32, array<u8>, i32) -> bool.");
+      else
+        push_instr("INTEROP_CALL", {"intrinsic", name, "6", "bool"}, line);
+      return true;
+    }
     if (!is_array_intrinsic(name))
       return false;
     const auto reject = [&](const std::string &reason) {
@@ -7503,9 +7518,8 @@ codegen::assemble_module(const ast_program &program,
             fn.body.push_back(load);
           }
 
-          // Array wrappers share the same exact five-operand contract as
-          // direct intrinsic calls. Their result is a typed handle/scalar,
-          // never an FFI-sized i64 inferred from its physical representation.
+          // Array wrappers and direct calls share the same typed result,
+          // including fixed signatures that need no element metadata.
           if (!em.emit_array_intrinsic(fn_decl, intrinsic_name, {},
                                        fn_decl.params.size(), fn_decl.line)) {
             // INTEROP_CALL "intrinsic" "name" argc ret_type

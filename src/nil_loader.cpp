@@ -6,6 +6,7 @@
 #include "binding_reference.hpp"
 #include "dynamic_type.hpp"
 #include "checked_conversion_intrinsic.hpp"
+#include "image_bgr24.hpp"
 #include "array_intrinsic.hpp"
 #include "concurrency_contract.hpp"
 #include "owned_contract.hpp"
@@ -1551,6 +1552,22 @@ nil_fault_analysis analyze_fault_body(const nil_function &function,
       break;
     }
     case Opcode::INTEROP_CALL: {
+      if (args.size() >= 2 && args[0] == "intrinsic" && args[1] == bgr24::name) {
+        if (!bgr24::valid_call(args)) fail(bgr24::invalid_call, pc);
+        if (state.stack.size() < bgr24::parameters.size())
+          fail("image.try_pack_bgr24 operand stack underflow", pc);
+        const auto start = state.stack.size() - bgr24::parameters.size();
+        for (std::size_t i = 0; i < bgr24::parameters.size(); ++i) {
+          const auto &actual = state.stack[start + i];
+          const std::string expected = bgr24::parameters[i];
+          if (expected == "i32" ? !integer_category(actual) : actual != "#typed:" + expected)
+            fail("image.try_pack_bgr24 requires " + expected + " at argument " +
+                 std::to_string(i + 1), pc);
+        }
+        pop(bgr24::parameters.size());
+        state.stack.push_back(stack_type("bool", module));
+        break;
+      }
       if (args.size() == 5 && args[0] == "intrinsic" && is_array_intrinsic(args[1])) {
         const auto element_type = canonical_dynamic_type(args[4]);
         auto leaf = element_type;

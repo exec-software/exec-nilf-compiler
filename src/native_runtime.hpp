@@ -345,6 +345,10 @@ std::int32_t nyrt_array_try_fill_rows(void *array, std::uint32_t expected_kind,
                                       std::int64_t offset, std::int64_t width,
                                       std::int64_t rows, std::int64_t stride,
                                       std::uint64_t item) noexcept;
+// Writes only the packed BGR payload into an existing byte array.
+std::int32_t nyrt_image_try_pack_bgr24(const void *pixels, std::int64_t width,
+                                       std::int64_t height, std::int64_t scale,
+                                       void *destination, std::int64_t offset) noexcept;
 std::int32_t nyrt_array_push(void *array, std::uint32_t expected_kind,
                              std::uint64_t value) noexcept;
 
