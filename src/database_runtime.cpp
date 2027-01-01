@@ -203,26 +203,35 @@ int readonly_action(void *context, int action, const char *first, const char *se
  }
 }
 
-bool restrict_sqlite(SQLite &s, sqlite3 *db) {
+const char *restrict_sqlite(SQLite &s, sqlite3 *db) {
+ if (s.sqlite3_db_readonly(db, "main") != 1) return "database: SQLite main database is not read-only";
+ // Verify each output independently. A previous zero is not evidence that
+ // the provider wrote the next required control's value.
  int enabled = -1;
- if (s.sqlite3_db_readonly(db, "main") != 1
-     || s.sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, &enabled) != SQLITE_OK || enabled != 0
-     || s.sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, &enabled) != SQLITE_OK || enabled != 0) return false;
+ if (s.sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, &enabled) != SQLITE_OK || enabled != 0)
+   return "database: SQLite could not confirm disabled extension loading";
+ enabled = -1;
+ if (s.sqlite3_db_config(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, &enabled) != SQLITE_OK || enabled != 0)
+   return "database: SQLite could not disable trusted schema";
  // Unsupported PRAGMAs may succeed without doing anything. Read the flag
  // back before installing the authorizer and exposing the handle.
  for (bool verify : {false, true}) {
    sqlite3_stmt *stmt = nullptr;
    const char *sql = verify ? "PRAGMA query_only" : "PRAGMA query_only=ON";
-   if (s.sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK || !stmt) return false;
+   if (s.sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK || !stmt)
+     return "database: SQLite could not prepare query-only control";
    int status = s.sqlite3_step(stmt);
    bool valid = status == SQLITE_DONE;
    if (verify) {
      const auto *value = status == SQLITE_ROW ? s.sqlite3_column_text(stmt, 0) : nullptr;
      valid = value && value[0] == '1' && value[1] == 0;
    }
-   if (s.sqlite3_finalize(stmt) != SQLITE_OK || !valid) return false;
+   if (s.sqlite3_finalize(stmt) != SQLITE_OK || !valid)
+     return verify ? "database: SQLite could not verify query-only mode" : "database: SQLite could not enable query-only mode";
  }
- return s.sqlite3_set_authorizer(db, readonly_action, &s) == SQLITE_OK;
+ if (s.sqlite3_set_authorizer(db, readonly_action, &s) != SQLITE_OK)
+   return "database: SQLite could not install the read-only authorizer";
+ return nullptr;
 }
 #endif
 Result sqlite_error(sqlite3 *db, int status, const char *phase) {
@@ -350,9 +359,11 @@ Result Context::open(const std::string &driver, const std::string &address, std:
    int status = s.sqlite3_open_v2(address.c_str(), &db, flags | SQLITE_OPEN_NOMUTEX, nullptr);
    if (status != SQLITE_OK) { auto error = sqlite_error(db, status, "open"); if (db) s.sqlite3_close_v2(db); return error; }
 #ifdef NIL_SQLITE_READONLY
-   if (readonly && !restrict_sqlite(s, db)) {
-     s.sqlite3_close_v2(db);
-     return fail("database: SQLite read-only controls unavailable");
+   if (readonly) {
+     if (const char *error = restrict_sqlite(s, db)) {
+       s.sqlite3_close_v2(db);
+       return fail(error);
+     }
    }
 #endif
    s.sqlite3_busy_timeout(db, static_cast<int>(timeout_ms));
