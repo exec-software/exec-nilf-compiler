@@ -51,6 +51,22 @@ macOS Mach-O. [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
 describes the signature and dependency checks. [NIL-0237](docs/design/NIL-0237-darwin-freestanding-export.md)
 describes the Darwin target, C symbol prefix and verification commands.
 
+## Target objects
+
+Use `nilcompiler --list-targets` to discover the object formats, LLVM
+triples and backends available in this build. Select the source and ABI
+with one [target profile](docs/design/NIL-0312-target-objects.md).
+
+```sh
+nilcompiler --emit-object --cfg-target=android/arm64 -o app.o main.ny
+nilcompiler --emit-object --cfg-target=ios-simulator/arm64 -o sim.o main.matrix
+```
+
+Supply the matching runtime and platform linker separately. Use
+`windows/x86_64` for MSVC or `windows-gnu/x86_64` for MinGW.
+`anomalous/x86_64` selects a freestanding entry and also accepts
+`--general-regs-only`. Ordinary compilation still builds a host bundle.
+
 ## Component references
 
 - [NIL-0245 — Elide redundant integer conversions](docs/design/NIL-0245-integer-boundaries.md)

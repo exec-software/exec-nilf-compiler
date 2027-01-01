@@ -19,7 +19,9 @@ struct source_target {
 };
 
 inline constexpr std::string_view compiler_platform() {
-#if defined(__ANDROID__)
+#if defined(__ANOMALOUS__)
+  return "anomalous";
+#elif defined(__ANDROID__)
   return "android";
 #elif defined(__EMSCRIPTEN__)
   return "emscripten";
@@ -34,6 +36,8 @@ inline constexpr std::string_view compiler_platform() {
   return "watchos";
 #elif TARGET_OS_TV
   return "tvos";
+#elif TARGET_OS_IPHONE && TARGET_OS_SIMULATOR
+  return "ios-simulator";
 #elif TARGET_OS_IPHONE
   return "ios";
 #else
@@ -85,10 +89,10 @@ inline constexpr std::string_view compiler_arch() {
 inline constexpr source_target compiler_target{compiler_platform(), compiler_arch()};
 
 inline constexpr std::string_view platform_name(std::string_view name) {
-  if (name == "darwin") return "macos";
+  if (name == "darwin" || name == "osx") return "macos";
   if (name == "win32") return "windows";
   for (auto known : {"linux", "windows", "macos", "ios", "tvos", "watchos", "visionos",
-                     "android", "freebsd", "openbsd", "netbsd", "emscripten", "wasi",
+                     "android", "anomalous", "ios-simulator", "windows-gnu", "freebsd", "openbsd", "netbsd", "emscripten", "wasi",
                      "freestanding"})
     if (name == known) return known;
   return {};

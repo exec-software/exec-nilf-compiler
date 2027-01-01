@@ -1158,6 +1158,14 @@ private:
       if (expected.empty()) throw std::runtime_error("Unknown cfg " + key + " '" + value + "'");
       const auto actual = key == "platform" ? options_.target.platform : options_.target.arch;
       if (actual == "unknown") throw std::runtime_error("Cannot determine compiler target " + key);
+      if (key == "platform") {
+        if (actual == "windows-gnu" && expected == "windows") return "1";
+        // Both simulator architectures select shared iOS code. Intel iOS
+        // has always denoted the simulator, even with the short spelling.
+        if (actual == "ios-simulator" && expected == "ios") return "1";
+        if (actual == "ios" && options_.target.arch == "x86_64" && expected == "ios-simulator")
+          return "1";
+      }
       return actual == expected ? "1" : "0";
     }
 

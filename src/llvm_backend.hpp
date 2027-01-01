@@ -66,6 +66,10 @@ public:
   // stacks does not, so this stays independent of the freestanding entry
   // rather than being implied by it.
   void setDisableRedZone(bool enabled);
+
+  // Apply before initialize(). Freestanding x86-64 ELF, integer code only.
+  // The caller is responsible for the register contract of external code.
+  void setGeneralRegsOnly(bool enabled);
   // Selects the code model generated code assumes. The default keeps the
   // host's small model, in which an address is reachable as a 32-bit absolute.
   // A freestanding consumer that places an object above 4 GiB needs `large`,

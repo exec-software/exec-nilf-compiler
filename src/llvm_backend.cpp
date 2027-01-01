@@ -1386,6 +1386,7 @@ struct NativeCodegen::Impl {
   bool freestanding_entry = false;
   std::string export_name;
   bool disable_red_zone = false;
+  bool general_regs_only = false;
   NativeCodegen::CodeModel code_model = NativeCodegen::CodeModel::Host;
   std::string requested_triple;
   llvm::Function *current_function = nullptr;
@@ -1585,6 +1586,10 @@ void NativeCodegen::setFreestandingExport(const std::string &name) {
   impl_->export_name = name;
 }
 
+void NativeCodegen::setGeneralRegsOnly(bool enabled) {
+  impl_->general_regs_only = enabled;
+}
+
 void NativeCodegen::setDisableRedZone(bool enabled) {
   impl_->disable_red_zone = enabled;
 }
@@ -1612,6 +1617,11 @@ bool NativeCodegen::emitLlvmIr(const std::string &path) {
   return !out.has_error();
 }
 
+// Apply the restriction to both the machine and every generated definition.
+// NoImplicitFloat alone does not prohibit all vectorized stack copies.
+static constexpr const char *general_register_features =
+    "-x87,-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,-avx512f";
+
 bool NativeCodegen::initialize() {
   llvm::InitializeNativeTarget();
   llvm::InitializeNativeTargetAsmPrinter();
@@ -1622,6 +1632,15 @@ bool NativeCodegen::initialize() {
   // session, and the module must have its final target layout before any IR is
   // generated.
   const bool cross_target = !impl_->requested_triple.empty();
+#ifdef NIL_LLVM_X86
+  if (cross_target) {
+    LLVMInitializeX86TargetInfo();
+    LLVMInitializeX86Target();
+    LLVMInitializeX86TargetMC();
+    LLVMInitializeX86AsmPrinter();
+    LLVMInitializeX86AsmParser();
+  }
+#endif
 #ifdef NIL_LLVM_AARCH64
   if (cross_target) {
     LLVMInitializeAArch64TargetInfo();
@@ -1634,6 +1653,17 @@ bool NativeCodegen::initialize() {
   const std::string target_triple =
       cross_target ? llvm::Triple::normalize(impl_->requested_triple)
                    : llvm::sys::getProcessTriple();
+  if (impl_->general_regs_only) {
+    const llvm::Triple triple(target_triple);
+    if (!impl_->freestanding_entry || !impl_->disable_red_zone ||
+        impl_->memory_mode != MemoryMode::UNSAFE_MANUAL ||
+        triple.getArch() != llvm::Triple::x86_64 || !triple.isOSBinFormatELF() ||
+        triple.isArch32Bit() || triple.isX32()) {
+      std::cerr << "[NativeCodegen] --general-regs-only requires an unmanaged "
+                   "freestanding x86_64 ELF target with no red zone\n";
+      return false;
+    }
+  }
   std::string target_error;
   const llvm::Target *target =
       llvm::TargetRegistry::lookupTarget(target_triple, target_error);
@@ -1664,11 +1694,16 @@ bool NativeCodegen::initialize() {
   case CodeModel::Host:
     break;
   }
+  // Anomalous loads a statically linked high-address vessel. Its linker
+  // script deliberately rejects a GOT. Hosted cross targets still need PIC.
+  std::optional<llvm::Reloc::Model> relocation;
+  if (cross_target)
+    relocation = impl_->freestanding_entry && impl_->requested_triple == "x86_64-unknown-none-elf"
+        ? llvm::Reloc::Static : llvm::Reloc::PIC_;
   auto target_machine = std::unique_ptr<llvm::TargetMachine>(
-      target->createTargetMachine(target_spec, "generic", "", target_options,
-                                  cross_target ? std::optional<llvm::Reloc::Model>(llvm::Reloc::PIC_)
-                                               : std::optional<llvm::Reloc::Model>(),
-                                  code_model));
+      target->createTargetMachine(target_spec, "generic",
+                                  impl_->general_regs_only ? general_register_features : "",
+                                  target_options, relocation, code_model));
   if (!target_machine) {
     std::cerr << "[NativeCodegen] Failed to create target machine for '"
               << target_triple << "'" << std::endl;
@@ -1701,11 +1736,29 @@ bool NativeCodegen::initialize() {
   return true;
 }
 
-static bool verify_native_module(llvm::Module &module, bool disable_red_zone) {
-  if (disable_red_zone) {
-    for (auto &function : module) {
-      if (function.isDeclaration()) continue;
-      function.addFnAttr(llvm::Attribute::NoRedZone);
+static bool verify_native_module(llvm::Module &module, bool disable_red_zone, bool general_regs_only) {
+  for (auto &function : module) {
+    if (function.isDeclaration()) continue;
+    if (disable_red_zone) function.addFnAttr(llvm::Attribute::NoRedZone);
+    if (!general_regs_only) continue;
+    function.addFnAttr(llvm::Attribute::NoImplicitFloat);
+    function.addFnAttr("target-features", general_register_features);
+    // Include synthesized wrappers and runtime calls, even when the original
+    // NIL signature was integer-only. This runs before object or IR output.
+    const auto forbidden = [](const llvm::Value *v) {
+      return v->getType()->isFloatingPointTy() || v->getType()->isVectorTy() ||
+             llvm::isa<llvm::InlineAsm>(v);
+    };
+    for (const auto &block : function) {
+      for (const auto &instruction : block) {
+        if (forbidden(&instruction) ||
+            std::any_of(instruction.op_begin(), instruction.op_end(),
+                        [&](const llvm::Use &operand) { return forbidden(operand.get()); })) {
+          std::cerr << "[NativeCodegen] --general-regs-only excludes floating-point, vector "
+                       "and inline assembly operations\n";
+          return false;
+        }
+      }
     }
   }
 
@@ -3007,6 +3060,30 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
   for (const auto &fn : mod.functions) {
     if (reachable_functions.count(&fn) == 0)
       continue;
+    if (impl_->general_regs_only) {
+      // NIL can carry floating-point payloads in integer ABI words. Check
+      // the reachable source-level signatures before that distinction is lost.
+      const auto forbidden = [](const nil_instruction &ins) {
+        if (ins.opname == "INLINE_ASM") return true;
+        if (ins.opname == "PUSH_CONST" && !ins.args.empty())
+          return is_floating_literal_spelling(ins.args.front());
+        if (ins.opname == "PUSH_CONST_STR") return false;
+        if (ins.opname == "CAST")
+          return !ins.args.empty() && native_floating_type(ins.args.back());
+        if (ins.opname == "LOAD_LOCAL" || ins.opname == "STORE_LOCAL" ||
+            ins.opname == "LOAD_GLOBAL" || ins.opname == "STORE_GLOBAL")
+          return ins.args.size() >= 2 && native_floating_type(ins.args.back());
+        return false;
+      };
+      if (native_floating_type(fn.return_type) ||
+          std::any_of(fn.params.begin(), fn.params.end(), [](const std::string &p) {
+            return native_floating_type(nil_parameter_type(p));
+          }) || std::any_of(fn.body.begin(), fn.body.end(), forbidden)) {
+        std::cerr << "[NativeCodegen] --general-regs-only rejects floating-point values "
+                     "or inline assembly in '" << fn.name << "'\n";
+        return false;
+      }
+    }
     // Normal program entry points are called by the platform/JIT with no Ny
     // arguments. Keep this invariant in the backend as well as the type
     // checker so --no-typecheck cannot manufacture an invalid main ABI.
@@ -9968,7 +10045,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     // does not introduce compact-unwind relocations or an EH frame.
     if (llvm::Triple(module.getTargetTriple()).isOSBinFormatMachO())
       leaf->setDoesNotThrow();
-    return verify_native_module(module, impl_->disable_red_zone);
+    return verify_native_module(module, impl_->disable_red_zone, impl_->general_regs_only);
   }
 
   const auto ny_main_function = native_functions.find("main");
@@ -10203,7 +10280,7 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
     llvm::appendToUsed(*impl_->module, {manifest});
   }
 
-  return verify_native_module(*impl_->module, impl_->disable_red_zone);
+  return verify_native_module(*impl_->module, impl_->disable_red_zone, impl_->general_regs_only);
 }
 
 int NativeCodegen::executeJIT(const std::vector<std::string> &program_args) {

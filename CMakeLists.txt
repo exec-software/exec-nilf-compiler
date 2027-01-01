@@ -297,6 +297,12 @@ if(NIL_ENABLE_LLVM)
             set(NIL_LLVM_CROSS_COMPONENTS AArch64)
             target_compile_definitions(nilcompiler_core PRIVATE NIL_LLVM_AARCH64=1)
         endif()
+        # Keep both architectures available on arm64 and x86 SDK hosts.
+        # Only advertise targets backed by components in this LLVM build.
+        if("X86" IN_LIST LLVM_TARGETS_TO_BUILD)
+            list(APPEND NIL_LLVM_CROSS_COMPONENTS X86)
+            set_property(SOURCE src/llvm_backend.cpp APPEND PROPERTY COMPILE_DEFINITIONS NIL_LLVM_X86=1)
+        endif()
         llvm_map_components_to_libnames(
             NILCOMPILER_LLVM_LIBRARIES
             Core
@@ -344,6 +350,12 @@ if(NILCOMPILER_POSTGRESQL_INCLUDE_DIR)
 endif()
 
 add_executable(nilcompiler src/main.cpp src/fault_report.cpp)
+if("X86" IN_LIST NIL_LLVM_CROSS_COMPONENTS)
+    target_compile_definitions(nilcompiler PRIVATE NIL_LLVM_X86=1)
+endif()
+if("AArch64" IN_LIST NIL_LLVM_CROSS_COMPONENTS)
+    target_compile_definitions(nilcompiler PRIVATE NIL_LLVM_AARCH64=1)
+endif()
 if(MSVC)
     # The Web Matrix fixtures overflow the default Windows thread reserve
     # during compilation. Reserve address space only for the compiler.

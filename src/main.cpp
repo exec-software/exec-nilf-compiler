@@ -11,6 +11,7 @@
 #include "../../common/atomic_file_replace.hpp"
 #include "compiler_features.hpp"
 #include "source_target.hpp"
+#include "object_targets.hpp"
 #include "compiler_module_fingerprint.hpp"
 #ifdef _WIN32
 #include "windows_target.hpp"
@@ -448,7 +449,10 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  -I, --sdk, --sdk-path <path>   Add an SDK/standard-library search "
          "root\n"
       << "  --print-target                 Show the compiler platform/architecture and exit\n"
-      << "  --cfg-target=OS/ARCH           Select source branches for analysis or loose NIL\n"
+      << "  --list-targets                 Print object profiles and available LLVM backends as JSON\n"
+      << "  --general-regs-only           Restrict Anomalous objects to integer registers\n"
+      << "  --emit-object                  Emit one target object without linking. Requires --cfg-target and -o\n"
+      << "  --cfg-target=OS/ARCH           Select source for analysis, --faults, loose NIL or --emit-object\n"
       << "  --cfg-feature=NAME             Enable a named source feature (repeatable)\n"
       << "  --no-typecheck                 Continue after type errors unless proof or feature checks are required\n"
       << "  --to-nildata <path>            Convert strict JSON to NILData 1 on stdout\n"
@@ -845,6 +849,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   std::string output_path;
   std::vector<std::string> sdk_include_paths; // User-specified SDK paths
   bool emit_binary_nil = false;
+  bool emit_object = false;
+  bool general_regs_only = false;
+  const ny::object_target *object_profile = nullptr;
   bool dependency_report = false;
   bool emit_library = false;
   bool compile_tests = false;
@@ -1000,6 +1007,25 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       no_stdlib = true;
     } else if (a == "--no-typecheck") {
       skip_typecheck = true;
+    } else if (a == "--list-targets") {
+      if (argc != 2) {
+        std::cerr << "Error: --list-targets must be used alone\n";
+        return 1;
+      }
+      ny::list_object_targets(std::cout);
+      return std::cout ? 0 : 1;
+    } else if (a == "--general-regs-only") {
+      if (general_regs_only) {
+        std::cerr << "Error: --general-regs-only was provided more than once\n";
+        return 1;
+      }
+      general_regs_only = true;
+    } else if (a == "--emit-object") {
+      if (emit_object) {
+        std::cerr << "Error: --emit-object was provided more than once\n";
+        return 1;
+      }
+      emit_object = true;
     } else if (a == "--print-target") {
       if (argc != 2) {
         std::cerr << "Error: --print-target must be used alone\n";
@@ -1051,8 +1077,33 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     return 1;
   }
 
-  if (cfg_target && !report_faults && (bundle_output || use_native || use_jit || emit_library || compile_tests || list_tests)) {
-    std::cerr << "Error: --cfg-target requires --analyze or executable NIL with --no-bundle\n";
+  if (general_regs_only && (!emit_object || !cfg_target || cfg_target->platform != "anomalous")) {
+    std::cerr << "Error: --general-regs-only requires --emit-object --cfg-target=anomalous/x86_64\n";
+    return 1;
+  }
+  if (emit_object) {
+    if (!cfg_target || output_path.empty() || use_native || use_jit || emit_library ||
+        emit_binary_nil || explicit_bundle_option || compile_tests || discovery || analysis ||
+        dependency_report || skip_typecheck || !link_libraries.empty() || bundle_interpreter ||
+        bundle_strict_bounds || source_debug || has_program_argument_boundary) {
+      std::cerr << "Error: --emit-object requires --cfg-target=OS/ARCH, -o FILE and checked source "
+                   "without other output, execution or linking options\n";
+      return 1;
+    }
+    object_profile = ny::find_object_target(*cfg_target);
+    if (!object_profile || !object_profile->available()) {
+      std::cerr << "Error: " << (object_profile ? "LLVM backend unavailable for " : "no object profile for ")
+                << cfg_target->platform << '/' << cfg_target->arch << ", see --list-targets\n";
+      return 1;
+    }
+    use_native = true;
+    bundle_output = false;
+    if (object_profile->freestanding) {
+      unmanaged = true;
+      no_context_registration = true;
+    }
+  } else if (cfg_target && !report_faults && (bundle_output || use_native || use_jit || emit_library || compile_tests || list_tests)) {
+    std::cerr << "Error: --cfg-target requires --analyze, --faults, --emit-object or executable NIL with --no-bundle\n";
     return 1;
   }
 
@@ -1069,7 +1120,9 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   // Share the input recorder only. An analysis session changes test
   // handling and source limits and stops before code generation.
   std::optional<ny::source_dependencies> binary_inputs;
+  std::optional<ny::source_dependencies> object_inputs;
   ny::source_dependencies *inputs = analysis;
+  if (emit_object) inputs = &object_inputs.emplace();
   if (dependency_report) {
     if (analysis || !emit_binary_nil || bundle_output || use_native || use_jit ||
         emit_library || compile_tests || list_tests || skip_typecheck ||
@@ -1939,6 +1992,22 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
   }
 
+  if (object_inputs) {
+    // The unit list omits preprocessor includes, inline graphs and binary
+    // containers. Check the same files the dependency recorder consumed.
+    if (!object_inputs->dependencies_consistent) {
+      std::cerr << "Error: --emit-object could not verify all source inputs\n";
+      return 1;
+    }
+    for (const auto &input : object_inputs->dependencies) {
+      std::error_code error;
+      if (std::filesystem::equivalent(input.first, output_path, error)) {
+        std::cerr << "Error: --emit-object destination is a source input\n";
+        return 1;
+      }
+    }
+  }
+
   if (!hive::check_inline_names(*combined, inline_origins, false, analysis)) return 1;
 
   std::map<std::string, std::string> services;
@@ -2667,6 +2736,16 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
 #if defined(NY_HAS_LLVM)
     ny::diag_success("[LLVM] Initializing native backend...");
     ny::NativeCodegen native;
+    if (object_profile) {
+      native.setTargetTriple(object_profile->triple);
+      if (object_profile->freestanding) {
+        native.setMemoryMode(ny::MemoryMode::UNSAFE_MANUAL);
+        native.setGeneralRegsOnly(general_regs_only);
+        native.setFreestandingEntry(true);
+        native.setDisableRedZone(true);
+        native.setCodeModel(ny::NativeCodegen::CodeModel::Large);
+      }
+    }
     if (!native.initialize()) {
       std::cerr << "Failed to initialize native backend\n";
       return 1;
@@ -2730,6 +2809,15 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
           std::cerr << "[Native] Failed to secure staged object file: "
                     << object_permission_error.message() << "\n";
           return 1;
+        }
+        if (object_profile) {
+          std::error_code publish_error;
+          if (!nil::detail::replace_output_file(obj_path, std::filesystem::path(output_path), publish_error)) {
+            std::cerr << "Failed to install object file: " << publish_error.message() << "\n";
+            return 1;
+          }
+          ny::diag_success("Created " + std::string(object_profile->format) + " object " + output_path);
+          return 0;
         }
         const auto native_runtime = find_native_runtime_archive(argv[0]);
         if (!native_runtime) {
