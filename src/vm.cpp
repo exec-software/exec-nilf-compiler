@@ -4664,67 +4664,113 @@ void VM::executeInstruction(const Instruction &instr) {
           command_line += quote(a);
         }
       }
+      // A blocking read of just one pipe can prevent the child from ever
+      // finishing its write to the other. Probe both on every turn and
+      // keep draining after each independent retention limit is reached.
+      struct capture_pipe {
+        HANDLE reader = nullptr, writer = nullptr;
+        std::string bytes;
+
+        ~capture_pipe() {
+          if (reader) CloseHandle(reader);
+          if (writer) CloseHandle(writer);
+        }
+        bool open(SECURITY_ATTRIBUTES &sa) {
+          // Absorb bursts even when the Windows scheduler rounds idle waits up.
+          return CreatePipe(&reader, &writer, &sa, 64 * 1024) &&
+                 SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0);
+        }
+        void close_writer() {
+          CloseHandle(writer);
+          writer = nullptr;
+        }
+        bool drain(std::size_t cap, bool &progress) {
+          if (!reader) return true;
+          DWORD available = 0;
+          if (PeekNamedPipe(reader, nullptr, 0, nullptr, &available, nullptr)) {
+            if (!available) return true;
+            char buffer[8192];
+            DWORD count = 0;
+            const DWORD request = std::min<DWORD>(available, sizeof(buffer));
+            if (ReadFile(reader, buffer, request, &count, nullptr)) {
+              bytes.append(buffer, std::min<std::size_t>(count, cap - bytes.size()));
+              progress = progress || count != 0;
+              return true;
+            }
+          }
+          if (GetLastError() != ERROR_BROKEN_PIPE) return false;
+          CloseHandle(reader);
+          reader = nullptr;
+          return true;
+        }
+      } out, err;
+
       SECURITY_ATTRIBUTES sa{};
       sa.nLength = sizeof(sa);
       sa.bInheritHandle = TRUE;
-      HANDLE out_read = nullptr, out_write = nullptr, err_read = nullptr,
-             err_write = nullptr;
-      if (!CreatePipe(&out_read, &out_write, &sa, 0) ||
-          !CreatePipe(&err_read, &err_write, &sa, 0)) {
+      if (!out.open(sa) || !err.open(sa)) {
         push_error("process.run: could not create output pipes");
         return;
       }
       STARTUPINFOA si{};
       si.cb = sizeof(si);
       si.dwFlags = STARTF_USESTDHANDLES;
-      si.hStdOutput = out_write;
-      si.hStdError = err_write;
+      si.hStdOutput = out.writer;
+      si.hStdError = err.writer;
       si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
       PROCESS_INFORMATION pi{};
       std::vector<char> mutable_command(command_line.begin(), command_line.end());
       mutable_command.push_back('\0');
       if (!CreateProcessA(nullptr, mutable_command.data(), nullptr, nullptr, TRUE,
                           0, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(out_read); CloseHandle(out_write);
-        CloseHandle(err_read); CloseHandle(err_write);
         push_error("process.run: could not start '" + program + "' (error " +
                    std::to_string(GetLastError()) + ")");
         return;
       }
-      CloseHandle(out_write); CloseHandle(err_write);
-      auto read_capped = [&](HANDLE handle) {
-        std::string captured;
-        char buffer[4096];
-        DWORD got = 0;
-        while (ReadFile(handle, buffer, sizeof(buffer), &got, nullptr) && got > 0) {
-          if (captured.size() + got > output_cap) {
-            captured.append(buffer, output_cap - captured.size());
-            break;
-          }
-          captured.append(buffer, got);
+      CloseHandle(pi.hThread);
+      out.close_writer();
+      err.close_writer();
+      const auto start = std::chrono::steady_clock::now();
+      bool exited = false, timed_out = false, failed = false;
+      for (;;) {
+        bool progress = false;
+        if (!out.drain(output_cap, progress) || !err.drain(output_cap, progress)) {
+          failed = true;
+          break;
         }
-        return captured;
-      };
-      std::string out = read_capped(out_read);
-      std::string err = read_capped(err_read);
-      CloseHandle(out_read); CloseHandle(err_read);
-      // Bound the wait by the timeout; on expiry, kill the child and report.
-      DWORD wait_result = WaitForSingleObject(pi.hProcess,
-          timeout_ms > 0 ? (DWORD)timeout_ms : INFINITE);
-      bool timed_out = wait_result == WAIT_TIMEOUT;
-      if (timed_out) {
+        // Recheck both pipes after the process signals, including a final
+        // write between a peek and the wait. Descendants may keep a writer.
+        if (exited && !progress) break;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        if (timeout_ms > 0 && elapsed >= timeout_ms) {
+          timed_out = true;
+          break;
+        }
+        const DWORD wait = WaitForSingleObject(pi.hProcess, progress ? 0 : 1);
+        if (wait == WAIT_OBJECT_0) exited = true;
+        else if (wait != WAIT_TIMEOUT) {
+          failed = true;
+          break;
+        }
+      }
+      if (!exited) {
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 5000);
       }
       DWORD exit_code = 0;
-      GetExitCodeProcess(pi.hProcess, &exit_code);
-      CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+      if (!GetExitCodeProcess(pi.hProcess, &exit_code)) failed = true;
+      CloseHandle(pi.hProcess);
       if (timed_out) {
         push_error("process.run: '" + program + "' exceeded its " +
                    std::to_string(timeout_ms) + "ms timeout");
         return;
       }
-      push_result((std::int64_t)exit_code, out, err);
+      if (failed) {
+        push_error("process.run: could not capture child output or exit status");
+        return;
+      }
+      push_result((std::int64_t)exit_code, out.bytes, err.bytes);
 #else
       // POSIX: fork, exec with redirected capped pipes, waitpid.
       int out_pipe[2], err_pipe[2];

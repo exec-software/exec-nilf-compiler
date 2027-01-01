@@ -373,6 +373,20 @@ if(BUILD_TESTING)
             --compiler $<TARGET_FILE:nilcompiler>)
     set_tests_properties(nil.library-assertion-paths PROPERTIES LABELS "tools;sdk;rc" TIMEOUT 60)
     # The full framework supplies the sibling execution tools and nilstd.
+    if(CMAKE_PROJECT_NAME STREQUAL "NILFramework" AND NOT CMAKE_CROSSCOMPILING)
+        set(capture_fixture "${CMAKE_CURRENT_BINARY_DIR}/vm-capture.exe")
+        add_test(NAME nil.vm-capture.build
+            COMMAND $<TARGET_FILE:nilcompiler> -q --bundle
+                --interpreter $<TARGET_FILE:nilinterpreter>
+                --sdk-path "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/vm_capture.ny"
+                -o "${capture_fixture}")
+        set_tests_properties(nil.vm-capture.build PROPERTIES
+            FIXTURES_SETUP vm_capture LABELS "runtime;vm" TIMEOUT 60)
+        add_test(NAME nil.vm-capture.run COMMAND "${capture_fixture}")
+        set_tests_properties(nil.vm-capture.run PROPERTIES
+            FIXTURES_REQUIRED vm_capture LABELS "runtime;vm" TIMEOUT 45)
+    endif()
     if(CMAKE_PROJECT_NAME STREQUAL "NILFramework" AND NIL_ENABLE_LLVM AND
        LLVM_FOUND AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME nil.native-monotonic-clock
