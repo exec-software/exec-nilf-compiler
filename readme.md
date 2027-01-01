@@ -32,6 +32,10 @@ reports the bounds. `niltest` runs, reduces and replays examples. Use
 [`--test-clock-ms`](docs/design/NIL-0302-test-clock.md) with `--test`
 or `--test-list` to fix wall time for one build.
 
+Run [`nilcompiler --faults`](docs/design/NIL-0310-escaping-faults.md) on
+a program to list possible synchronous faults per lowered function. Check
+`complete` before relying on an empty `escapes` array.
+
 Run [`nilcompiler --services`](docs/design/NIL-0303-test-providers.md) to
 trace named services from `main`. Add `--services` to `--test-list` for paths
 from each test. Select a checked `@test_provider` with `--test-provider NAME`

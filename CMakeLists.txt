@@ -343,7 +343,7 @@ if(NILCOMPILER_POSTGRESQL_INCLUDE_DIR)
     target_compile_definitions(nilruntime_objects PRIVATE NIL_DB_POSTGRESQL=1)
 endif()
 
-add_executable(nilcompiler src/main.cpp)
+add_executable(nilcompiler src/main.cpp src/fault_report.cpp)
 if(MSVC)
     # The Web Matrix fixtures overflow the default Windows thread reserve
     # during compilation. Reserve address space only for the compiler.

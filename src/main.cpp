@@ -38,6 +38,7 @@
 #include "type_checker.hpp"
 #include "test_clock.hpp"
 #include "test_harness.hpp"
+#include "fault_report.hpp"
 #include "test_providers.hpp"
 #include "executable_context.hpp"
 #include "secure_file_io.hpp"
@@ -414,6 +415,7 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  -o, --out, --output <path>     Set the output path\n"
       << "  --test                         Build a test harness accepting a test ID and any generated inputs\n"
       << "  --test-list                    List checked tests; no output artifact or execution\n"
+      << "  --faults                       Report escaping typed faults per function without running code\n"
       << "  --services                     Report named services reachable from main or each --test-list case\n"
       << "  --test-provider NAME           Select a named provider in a checked test build (repeat up to eight)\n"
       << "  --test-clock-ms N              Fix Unix wall time in milliseconds for --test or --test-list\n"
@@ -848,6 +850,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   bool compile_tests = false;
   bool list_tests = false;
   bool report_services = false;
+  bool report_faults = false;
   std::set<std::string> selected_providers;
   std::optional<std::int64_t> test_clock_ms;
   bool use_native = false;
@@ -921,6 +924,12 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       }
       compile_tests = a == "--test";
       list_tests = a == "--test-list";
+    } else if (a == "--faults") {
+      if (report_faults) {
+        std::cerr << "Error: --faults was provided more than once\n";
+        return 1;
+      }
+      report_faults = true;
     } else if (a == "--services") {
       if (report_services) {
         std::cerr << "Error: --services was provided more than once\n";
@@ -1031,13 +1040,18 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     std::cerr << "Error: --services requires checked program or --test-list discovery only\n";
     return 1;
   }
-  const bool discovery = list_tests || report_services;
+  if (report_faults && (compile_tests || list_tests || report_services || analysis ||
+                        emit_library || skip_typecheck || dependency_report)) {
+    std::cerr << "Error: --faults requires a checked production program and its own report mode\n";
+    return 1;
+  }
+  const bool discovery = list_tests || report_services || report_faults;
   if (test_clock_ms && !compile_tests && !list_tests) {
     std::cerr << "Error: --test-clock-ms requires --test or --test-list\n";
     return 1;
   }
 
-  if (cfg_target && (bundle_output || use_native || use_jit || emit_library || compile_tests || list_tests)) {
+  if (cfg_target && !report_faults && (bundle_output || use_native || use_jit || emit_library || compile_tests || list_tests)) {
     std::cerr << "Error: --cfg-target requires --analyze or executable NIL with --no-bundle\n";
     return 1;
   }
@@ -1077,7 +1091,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
                      no_context_registration || explicit_bundle_option ||
                      bundle_interpreter || bundle_strict_bounds ||
                      !link_libraries.empty() || has_program_argument_boundary)) {
-    std::cerr << "Error: " << (list_tests ? "--test-list" : "--services")
+    std::cerr << "Error: " << (list_tests ? "--test-list" : report_faults ? "--faults" : "--services")
               << " is discovery only; output, backend, execution, linking, and artifact options are not accepted\n";
     return 1;
   }
@@ -2258,7 +2272,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
               });
   }
 
-  opts.include_source_debug = source_debug;
+  opts.include_source_debug = source_debug || report_faults;
   opts.emit_context_registration = !no_context_registration;
   if (compile_tests || list_tests) opts.mode = ny::build_mode::test_mode;
   ny::codegen generator(opts);
@@ -2269,7 +2283,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       checked_module = generator.generate_module(*combined, &codegen_diags);
       if (!checked_module) {
         for (const auto &diagnostic : codegen_diags) {
-          std::cerr << (list_tests || compile_tests ? "Test" : "Service report")
+          std::cerr << (list_tests || compile_tests ? "Test" : report_faults ? "Fault report" : "Service report")
                     << " code generation error at line " << diagnostic.line << ": "
                     << diagnostic.message;
           if (!diagnostic.hint.empty()) std::cerr << " (" << diagnostic.hint << ')';
@@ -2277,6 +2291,11 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         }
         if (codegen_diags.empty()) std::cerr << "Code generation failed\n";
         return 1;
+      }
+      if (report_faults) {
+        const auto report = ny::fault_report_json(*checked_module);
+        std::cout << report << '\n';
+        return std::cout ? 0 : 1;
       }
       // Capture paths before the wall clock becomes a literal. Validate the
       // rewrite before publishing a manifest, even in discovery-only mode.
@@ -2297,7 +2316,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       if (test_clock_ms) ny::apply_test_clock(*checked_module, *test_clock_ms);
       ny::add_test_harness(*checked_module);
     } catch (const std::exception &error) {
-      std::cerr << (list_tests || compile_tests ? "Test harness error: " : "Service report error: ")
+      std::cerr << (list_tests || compile_tests ? "Test harness error: " : report_faults ? "Fault report error: " : "Service report error: ")
                 << error.what() << '\n';
       return 1;
     }
