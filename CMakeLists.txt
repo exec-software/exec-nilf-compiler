@@ -11,6 +11,7 @@ include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 
 option(NIL_ENABLE_LLVM "Enable the optional LLVM native backend" ON)
+option(NIL_PATTERN_NO_CACHE "Compile patterns per call without a thread-local program cache" OFF)
 option(NIL_ENABLE_OPENSSL_TLS "Enable interpreter TLS on Linux using OpenSSL 3" OFF)
 option(NIL_ENABLE_ICU_IDNA "Enable interpreter UTS #46 domain conversion using ICU" OFF)
 option(NIL_ENABLE_DESKTOP_INHIBIT "Enable desktop session sleep inhibitor leases on Linux using GIO" OFF)
@@ -114,6 +115,9 @@ add_library(nilruntime_objects OBJECT
     src/nildata.cpp
 )
 target_compile_features(nilruntime_objects PUBLIC cxx_std_17)
+if(NIL_PATTERN_NO_CACHE)
+    set_property(SOURCE src/pattern_engine.cpp APPEND PROPERTY COMPILE_DEFINITIONS NIL_PATTERN_NO_CACHE=1)
+endif()
 target_link_libraries(nilruntime_objects PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 set_target_properties(nilruntime_objects PROPERTIES
     CXX_EXTENSIONS OFF
@@ -426,6 +430,21 @@ if(BUILD_TESTING)
                 --interpreter $<TARGET_FILE:nilinterpreter>
                 --nilstd "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src")
         set_tests_properties(matrix.expression-joins PROPERTIES LABELS "matrix;routes;rc" TIMEOUT 180)
+    endif()
+    add_executable(nil_pattern_preflight_tests tests/pattern_preflight.cpp)
+    target_link_libraries(nil_pattern_preflight_tests PRIVATE nilruntime)
+    target_include_directories(nil_pattern_preflight_tests PRIVATE src)
+    add_test(NAME nil.pattern-engine-preflight COMMAND nil_pattern_preflight_tests)
+    set_tests_properties(nil.pattern-engine-preflight PROPERTIES LABELS "runtime;patterns")
+    # Exercise the same contracts as nil.pattern-engine in an ordinary hosted build.
+    if(NOT NIL_PATTERN_NO_CACHE)
+        add_executable(nil_uncached_pattern_tests
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tests/pattern_engine_tests.cpp" src/pattern_engine.cpp)
+        target_compile_features(nil_uncached_pattern_tests PRIVATE cxx_std_17)
+        target_include_directories(nil_uncached_pattern_tests PRIVATE src)
+        target_compile_definitions(nil_uncached_pattern_tests PRIVATE NIL_PATTERN_NO_CACHE=1)
+        add_test(NAME nil.pattern-engine-uncached COMMAND nil_uncached_pattern_tests)
+        set_tests_properties(nil.pattern-engine-uncached PROPERTIES LABELS "runtime;patterns")
     endif()
     add_executable(ny_preprocessor_identity_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/preprocessor_identity_tests.cpp")

@@ -340,21 +340,41 @@ struct program {
 class compiler {
 public:
   explicit compiler(const parser &syntax) : syntax_(syntax) {}
-  std::shared_ptr<const program> compile(std::size_t root) {
+  program compile(std::size_t root) {
+    // Run the same lowering in counting mode first. A small repetition can
+    // exceed an instruction, step or loop budget long before its expanded
+    // program fits in memory. Preserve the order of those checks.
+    lower(root);
+    output_.code.reserve(position_);
     output_.names = syntax_.names;
-    emit(operation::save).slot = 0;
-    compile_node(root);
-    emit(operation::save).slot = 1;
-    emit(operation::accept);
-    return std::make_shared<const program>(std::move(output_));
+    counting_ = false;
+    steps_ = position_ = output_.loops = 0;
+    lower(root);
+    return std::move(output_);
   }
 
 private:
   const parser &syntax_;
   program output_;
   std::size_t steps_ = 0;
+  std::size_t position_ = 0;
+  bool counting_ = true;
+  instruction scratch_;
+
+  void lower(std::size_t root) {
+    emit(operation::save).slot = 0;
+    compile_node(root);
+    emit(operation::save).slot = 1;
+    emit(operation::accept);
+  }
+  // Lowering writes instruction fields but never reads them back.
+  instruction &patch(std::size_t index) {
+    return counting_ ? scratch_ : output_.code[index];
+  }
   instruction &emit(operation code) {
-    if (output_.code.size() >= limits::instructions) exceeded("compiled instructions");
+    if (position_ >= limits::instructions) exceeded("compiled instructions");
+    ++position_;
+    if (counting_) return scratch_;
     instruction value;
     value.code = code;
     output_.code.push_back(value);
@@ -382,25 +402,25 @@ private:
         if (child + 1 == value.children.size()) {
           compile_node(value.children[child]);
         } else {
-          const auto branch = output_.code.size();
+          const auto branch = position_;
           emit(operation::split).first = branch + 1;
           compile_node(value.children[child]);
-          jumps.push_back(output_.code.size());
+          if (!counting_) jumps.push_back(position_);
           emit(operation::jump);
-          output_.code[branch].second = output_.code.size();
+          patch(branch).second = position_;
         }
       }
-      for (const auto jump : jumps) output_.code[jump].first = output_.code.size();
+      for (const auto jump : jumps) patch(jump).first = position_;
       break;
     }
     case node_kind::lookahead: {
-      const auto assertion = output_.code.size();
+      const auto assertion = position_;
       auto &entry = emit(operation::lookahead);
       entry.first = assertion + 1;
       entry.negative = value.negative;
       compile_node(value.children.front());
       emit(operation::accept);
-      output_.code[assertion].second = output_.code.size();
+      patch(assertion).second = position_;
       break;
     }
     case node_kind::repeat: {
@@ -409,32 +429,32 @@ private:
       if (value.maximum == unlimited) {
         if (output_.loops >= limits::loop_slots) exceeded("repetition loop slots");
         const auto loop = output_.loops++;
-        const auto branch = output_.code.size();
+        const auto branch = position_;
         emit(operation::split);
-        const auto body = output_.code.size();
+        const auto body = position_;
         emit(operation::mark).slot = loop;
         compile_node(value.children.front());
-        const auto check = output_.code.size();
+        const auto check = position_;
         auto &progress = emit(operation::progress);
         progress.slot = loop;
         progress.first = branch;
-        const auto end = output_.code.size();
-        output_.code[check].second = end;
-        output_.code[branch].first = value.lazy ? end : body;
-        output_.code[branch].second = value.lazy ? body : end;
+        const auto end = position_;
+        patch(check).second = end;
+        patch(branch).first = value.lazy ? end : body;
+        patch(branch).second = value.lazy ? body : end;
       } else {
         std::vector<std::size_t> branches;
         for (std::size_t count = value.minimum; count < value.maximum; ++count) {
-          const auto branch = output_.code.size();
-          branches.push_back(branch);
+          const auto branch = position_;
+          if (!counting_) branches.push_back(branch);
           emit(operation::split);
-          if (value.lazy) output_.code[branch].second = branch + 1;
-          else output_.code[branch].first = branch + 1;
+          if (value.lazy) patch(branch).second = branch + 1;
+          else patch(branch).first = branch + 1;
           compile_node(value.children.front());
         }
         for (const auto branch : branches) {
-          if (value.lazy) output_.code[branch].first = output_.code.size();
-          else output_.code[branch].second = output_.code.size();
+          if (value.lazy) patch(branch).first = position_;
+          else patch(branch).second = position_;
         }
       }
       break;
@@ -443,6 +463,19 @@ private:
   }
 };
 
+program compile_program(std::string_view pattern, bool ignore_ascii_case) {
+  parser syntax(pattern, ignore_ascii_case);
+  const auto root = syntax.parse();
+  return compiler(syntax).compile(root);
+}
+
+#ifdef NIL_PATTERN_NO_CACHE
+// A single-use task can own its program for the duration of one API call.
+// A line search still compiles once for the entire input.
+std::unique_ptr<const program> get_program(std::string_view pattern, bool ignore_ascii_case = false) {
+  return std::make_unique<const program>(compile_program(pattern, ignore_ascii_case));
+}
+#else
 struct cache_entry {
   std::string source;
   bool ignore_ascii_case;
@@ -464,9 +497,7 @@ std::shared_ptr<const program> get_program(std::string_view pattern, bool ignore
                 cache.entries.begin() + index + 1);
     return result;
   }
-  parser syntax(pattern, ignore_ascii_case);
-  const auto root = syntax.parse();
-  auto compiled = compiler(syntax).compile(root);
+  auto compiled = std::make_shared<const program>(compile_program(pattern, ignore_ascii_case));
   std::size_t bytes = sizeof(program) + sizeof(cache_entry) + pattern.size() +
       compiled->code.capacity() * sizeof(instruction) +
       compiled->names.capacity() * sizeof(std::string);
@@ -483,6 +514,7 @@ std::shared_ptr<const program> get_program(std::string_view pattern, bool ignore
   }
   return compiled;
 }
+#endif
 
 struct choice {
   std::size_t pc = 0;
