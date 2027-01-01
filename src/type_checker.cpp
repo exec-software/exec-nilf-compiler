@@ -8650,6 +8650,14 @@ void type_checker::visit(ast_identifier_expr &e) {
     s = nullptr;
   }
 
+  // A module's synthetic type slot serves static member lookup. It
+  // must not hide a same-named callable in value position, such as
+  // greeting::greeting or an immutable callback bound to that function.
+  const symbol *namespace_binding =
+      s && s->defining_node && s->defining_node->kind == ast_node_kind::module_decl_node &&
+      e.name.find("::") == std::string::npos ? s : nullptr;
+  if (namespace_binding) s = nullptr;
+
   // 1b. Try current module qualified lookup (if not found locally)
   if (!s && current_module_) {
     std::string qualified = *current_module_ + "::" + e.name;
@@ -8668,6 +8676,11 @@ void type_checker::visit(ast_identifier_expr &e) {
       s = symbols_.lookup(*imported_name);
     }
   }
+
+  // Preserve namespace semantics unless ordinary resolution found a
+  // specific function. Ambiguous imports were diagnosed above.
+  if (namespace_binding && (!s || s->kind != symbol_kind::function_symbol))
+    s = namespace_binding;
 
   // 3. Try qualified name resolution
   if (!s && e.name.find("::") != std::string::npos) {
