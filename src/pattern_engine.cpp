@@ -340,13 +340,13 @@ struct program {
 class compiler {
 public:
   explicit compiler(const parser &syntax) : syntax_(syntax) {}
-  std::shared_ptr<const program> compile(std::size_t root) {
+  program compile(std::size_t root) {
     output_.names = syntax_.names;
     emit(operation::save).slot = 0;
     compile_node(root);
     emit(operation::save).slot = 1;
     emit(operation::accept);
-    return std::make_shared<const program>(std::move(output_));
+    return std::move(output_);
   }
 
 private:
@@ -443,6 +443,19 @@ private:
   }
 };
 
+program compile_program(std::string_view pattern, bool ignore_ascii_case) {
+  parser syntax(pattern, ignore_ascii_case);
+  const auto root = syntax.parse();
+  return compiler(syntax).compile(root);
+}
+
+#ifdef NIL_PATTERN_NO_CACHE
+// A single-use task can own its program for the duration of one API call.
+// A line search still compiles once for the entire input.
+std::unique_ptr<const program> get_program(std::string_view pattern, bool ignore_ascii_case = false) {
+  return std::make_unique<const program>(compile_program(pattern, ignore_ascii_case));
+}
+#else
 struct cache_entry {
   std::string source;
   bool ignore_ascii_case;
@@ -464,9 +477,7 @@ std::shared_ptr<const program> get_program(std::string_view pattern, bool ignore
                 cache.entries.begin() + index + 1);
     return result;
   }
-  parser syntax(pattern, ignore_ascii_case);
-  const auto root = syntax.parse();
-  auto compiled = compiler(syntax).compile(root);
+  auto compiled = std::make_shared<const program>(compile_program(pattern, ignore_ascii_case));
   std::size_t bytes = sizeof(program) + sizeof(cache_entry) + pattern.size() +
       compiled->code.capacity() * sizeof(instruction) +
       compiled->names.capacity() * sizeof(std::string);
@@ -483,6 +494,7 @@ std::shared_ptr<const program> get_program(std::string_view pattern, bool ignore
   }
   return compiled;
 }
+#endif
 
 struct choice {
   std::size_t pc = 0;

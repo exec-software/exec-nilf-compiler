@@ -31,6 +31,12 @@ macOS Mach-O. [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
 describes the signature and dependency checks. [NIL-0237](docs/design/NIL-0237-darwin-freestanding-export.md)
 describes the Darwin target, C symbol prefix and verification commands.
 
+The pattern engine normally caches compiled patterns per thread. For an
+embedded build that handles a single request, compile `src/pattern_engine.cpp`
+with `-DNIL_PATTERN_NO_CACHE=1`. The equivalent runtime CMake option is
+`-DNIL_PATTERN_NO_CACHE=ON`. [NIL-0304](docs/design/NIL-0304-uncached-patterns.md)
+describes the ownership and testing requirements.
+
 ## Component references
 
 - [NIL-0245 — Elide redundant integer conversions](docs/design/NIL-0245-integer-boundaries.md)
