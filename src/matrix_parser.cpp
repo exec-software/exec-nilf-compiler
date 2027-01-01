@@ -1437,7 +1437,7 @@ std::vector<ny::ast_annotation> parser::parse_annotations() {
     annotation.name = nil_symbol(annotation.name);
     for (std::size_t at = 0; (at = annotation.name.find('.', at)) != std::string::npos; at += 2)
       annotation.name.replace(at, 1, "::");
-    for (const auto *builtin : {"intrinsic", "interop", "inline", "test", "if_test_mode",
+    for (const auto *builtin : {"intrinsic", "interop", "inline", "test", "if_test_mode", "service", "test_provider",
                                 "ai_context", "doc", "category", "performance", "deprecated",
                                 "generate", "property", "example", "integration", "suite", "effects",
                                 "decorate", "signature", "operator", "kernel"}) {
@@ -2888,9 +2888,12 @@ std::shared_ptr<ny::ast_stmt> parser::parse_statement() {
   if ((peek().is_name() && peek(1).is(kw::begin) && peek(2).is(kw::test)) ||
       check(kw::note) || check(matrix::token_kind::annotation)) {
     const auto annotations = parse_annotations();
-    for (const auto &annotation : annotations)
+    for (const auto &annotation : annotations) {
       if (annotation.has_name("effects"))
         error(start, "Effect limits require a module-level paragraph");
+      if (annotation.has_name("service") || annotation.has_name("test_provider"))
+        error(start, "Service annotations require a module-level paragraph");
+    }
     if (peek().is_name() && peek(1).is(kw::begin) && peek(2).is(kw::test)) {
       const auto name = advance();
       auto test = std::static_pointer_cast<ny::ast_test_block>(parse_test(name.line, name.lexeme));

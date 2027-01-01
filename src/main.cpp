@@ -38,6 +38,7 @@
 #include "type_checker.hpp"
 #include "test_clock.hpp"
 #include "test_harness.hpp"
+#include "test_providers.hpp"
 #include "executable_context.hpp"
 #include "secure_file_io.hpp"
 #if defined(NY_HAS_LLVM)
@@ -398,6 +399,8 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  nilcompiler --list-analysis-rules  List built-in analyzer rules as JSON\n"
       << "  nilcompiler --test-list [options] <source> [...]\n"
       << "              Discover checked tests as JSON without executing user code\n"
+      << "  nilcompiler --services [options] <source> [...]\n"
+      << "              Trace named services from main without executing user code\n"
       << "  nilcompiler --check-submission <path|->  Check a pure Matrix submission; no execution\n"
       << "  nilcompiler --check-submission-request <path|->  Check a NILData submission request\n"
       << "  nilcompiler --evaluate-submission <path|->  Evaluate a bounded pure Matrix submission\n"
@@ -411,6 +414,8 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  -o, --out, --output <path>     Set the output path\n"
       << "  --test                         Build a test harness accepting a test ID and any generated inputs\n"
       << "  --test-list                    List checked tests; no output artifact or execution\n"
+      << "  --services                     Report named services reachable from main or each --test-list case\n"
+      << "  --test-provider NAME           Select a named provider in a checked test build (repeat up to eight)\n"
       << "  --test-clock-ms N              Fix Unix wall time in milliseconds for --test or --test-list\n"
       << "  --bundle[=true]                Bundle NIL with nilinterpreter "
          "(default)\n"
@@ -841,6 +846,8 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   bool emit_library = false;
   bool compile_tests = false;
   bool list_tests = false;
+  bool report_services = false;
+  std::set<std::string> selected_providers;
   std::optional<std::int64_t> test_clock_ms;
   bool use_native = false;
   bool use_jit = false;
@@ -913,6 +920,19 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       }
       compile_tests = a == "--test";
       list_tests = a == "--test-list";
+    } else if (a == "--services") {
+      if (report_services) {
+        std::cerr << "Error: --services was provided more than once\n";
+        return 1;
+      }
+      report_services = true;
+    } else if (a == "--test-provider") {
+      if (i + 1 >= argc || !ny::valid_service_id(argv[++i]) ||
+          selected_providers.size() >= 8 || !selected_providers.emplace(argv[i]).second) {
+        std::cerr << "Error: --test-provider requires up to eight unique lowercase dotted IDs "
+                     "of at most 63 bytes, excluding time.now\n";
+        return 1;
+      }
     } else if (a == "--test-clock-ms") {
       if (test_clock_ms) {
         std::cerr << "Error: --test-clock-ms was provided more than once\n";
@@ -1002,6 +1022,15 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
   }
 
+  if (!selected_providers.empty() && !compile_tests && !list_tests) {
+    std::cerr << "Error: --test-provider requires --test or --test-list\n";
+    return 1;
+  }
+  if (report_services && (compile_tests || analysis || emit_library || skip_typecheck || dependency_report)) {
+    std::cerr << "Error: --services requires checked program or --test-list discovery only\n";
+    return 1;
+  }
+  const bool discovery = list_tests || report_services;
   if (test_clock_ms && !compile_tests && !list_tests) {
     std::cerr << "Error: --test-clock-ms requires --test or --test-list\n";
     return 1;
@@ -1012,7 +1041,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     return 1;
   }
 
-  if (output_path.empty() && !list_tests) {
+  if (output_path.empty() && !discovery) {
     if (!input_paths.empty()) {
       const std::string &last = input_paths.back();
       if (last.size() >= 4 && last.substr(last.size() - 4) == ".nil") {
@@ -1042,15 +1071,16 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     std::cerr << "Error: --test and --test-list require full type checking and cannot be combined with --no-typecheck, --emit-library, or --analyze\n";
     return 1;
   }
-  if (list_tests && (!output_path.empty() || use_native || use_jit || emit_binary_nil ||
+  if (discovery && (!output_path.empty() || use_native || use_jit || emit_binary_nil ||
                      unmanaged || embed_context || source_debug ||
                      no_context_registration || explicit_bundle_option ||
                      bundle_interpreter || bundle_strict_bounds ||
                      !link_libraries.empty() || has_program_argument_boundary)) {
-    std::cerr << "Error: --test-list is discovery only; output, backend, execution, linking, and artifact options are not accepted\n";
+    std::cerr << "Error: " << (list_tests ? "--test-list" : "--services")
+              << " is discovery only; output, backend, execution, linking, and artifact options are not accepted\n";
     return 1;
   }
-  if (list_tests) g_verbosity_level = 0; // stdout is exclusively the manifest.
+  if (discovery) g_verbosity_level = 0; // stdout is exclusively the manifest.
 
   if ((bundle_interpreter || bundle_strict_bounds) &&
       (!bundle_output || use_native || use_jit || emit_library || analysis || list_tests)) {
@@ -1058,7 +1088,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     return 1;
   }
 
-  if (input_paths.empty() || (output_path.empty() && !list_tests)) {
+  if (input_paths.empty() || (output_path.empty() && !discovery)) {
     std::cerr
         << "Error: Must provide at least one input file and an output file\n";
     print_usage();
@@ -1896,6 +1926,19 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
 
   if (!hive::check_inline_names(*combined, inline_origins, false, analysis)) return 1;
 
+  std::map<std::string, std::string> services;
+  try {
+    services = ny::prepare_services(*combined, selected_providers);
+  } catch (const ny::service_error &error) {
+    if (analysis)
+      analysis->add("NIL0002", "error", error.what(), error.file, error.line, 0, 0, "");
+    else {
+      if (!error.file.empty()) std::cerr << error.file << ':' << error.line << ": ";
+      std::cerr << "Service declaration error: " << error.what() << '\n';
+    }
+    return 1;
+  }
+
   // Analysis retains test declarations for editor checking. Production removes
   // them before semantic checking so no test-only symbols or bodies can leak
   // into an ordinary artifact; explicit discovery/build checks the full suite.
@@ -2219,28 +2262,42 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   if (compile_tests || list_tests) opts.mode = ny::build_mode::test_mode;
   ny::codegen generator(opts);
   std::vector<ny::codegen_diagnostic> codegen_diags;
-  std::unique_ptr<ny::nil_module> test_nil_module;
-  if (compile_tests || list_tests) {
+  std::unique_ptr<ny::nil_module> checked_module;
+  if (compile_tests || discovery) {
     try {
-      test_nil_module = generator.generate_module(*combined, &codegen_diags);
-      if (!test_nil_module) {
+      checked_module = generator.generate_module(*combined, &codegen_diags);
+      if (!checked_module) {
         for (const auto &diagnostic : codegen_diags) {
-          std::cerr << "Test code generation error at line " << diagnostic.line << ": "
+          std::cerr << (list_tests || compile_tests ? "Test" : "Service report")
+                    << " code generation error at line " << diagnostic.line << ": "
                     << diagnostic.message;
           if (!diagnostic.hint.empty()) std::cerr << " (" << diagnostic.hint << ')';
           std::cerr << '\n';
         }
-        if (codegen_diags.empty()) std::cerr << "Test code generation failed\n";
+        if (codegen_diags.empty()) std::cerr << "Code generation failed\n";
         return 1;
       }
-      if (test_clock_ms) ny::apply_test_clock(*test_nil_module, *test_clock_ms);
-      if (list_tests) {
-        std::cout << ny::test_manifest_json(*test_nil_module);
+      // Capture paths before the wall clock becomes a literal. Validate the
+      // rewrite before publishing a manifest, even in discovery-only mode.
+      std::optional<ny::service_report_index> index;
+      if (report_services) index.emplace(*checked_module, services, test_clock_ms.has_value());
+      if (report_services && !list_tests) {
+        const auto json = index->json("main");
+        std::cout << "{\"schema\":\"nil.services.v1\",\"root\":\"main\",\"serviceReport\":"
+                  << json << "}\n";
         return std::cout ? 0 : 1;
       }
-      ny::add_test_harness(*test_nil_module);
+      if (list_tests) {
+        const auto manifest = ny::test_manifest_json(*checked_module, index ? &*index : nullptr);
+        if (test_clock_ms) ny::apply_test_clock(*checked_module, *test_clock_ms);
+        std::cout << manifest;
+        return std::cout ? 0 : 1;
+      }
+      if (test_clock_ms) ny::apply_test_clock(*checked_module, *test_clock_ms);
+      ny::add_test_harness(*checked_module);
     } catch (const std::exception &error) {
-      std::cerr << "Test harness error: " << error.what() << '\n';
+      std::cerr << (list_tests || compile_tests ? "Test harness error: " : "Service report error: ")
+                << error.what() << '\n';
       return 1;
     }
   }
@@ -2298,11 +2355,11 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   std::unique_ptr<ny::nil_module> native_nil_module;
   bool ok;
   if (use_native) {
-    native_nil_module = compile_tests ? std::move(test_nil_module)
+    native_nil_module = compile_tests ? std::move(checked_module)
                                      : generator.generate_module(*combined, &codegen_diags);
     ok = static_cast<bool>(native_nil_module);
   } else if (compile_tests || bundle_output) {
-    auto module = compile_tests ? std::move(test_nil_module)
+    auto module = compile_tests ? std::move(checked_module)
                                 : generator.generate_module(*combined, &codegen_diags);
     ok = false;
     if (module) {

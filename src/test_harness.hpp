@@ -5,6 +5,7 @@
 #pragma once
 
 #include "codegen.hpp"
+#include "service_report.hpp"
 
 #include <algorithm>
 #include <sstream>
@@ -19,19 +20,6 @@ namespace ny {
 // incomplete, not a successful test. Test stdout/stderr remain ordinary data.
 inline constexpr int nil_test_success_status = 77;
 inline constexpr int nil_test_invalid_selection_status = 2;
-
-inline std::string test_json_string(const std::string &value) {
-  static constexpr char hex[] = "0123456789abcdef";
-  std::string result = "\"";
-  for (const unsigned char byte : value) {
-    if (byte == '"' || byte == '\\') {
-      result += '\\'; result += static_cast<char>(byte);
-    } else if (byte < 0x20) {
-      result += "\\u00"; result += hex[byte >> 4]; result += hex[byte & 15];
-    } else result += static_cast<char>(byte);
-  }
-  return result + '"';
-}
 
 inline void validate_test_cases(const nil_module &module) {
   std::unordered_set<std::string> ids;
@@ -61,7 +49,8 @@ inline void validate_test_cases(const nil_module &module) {
   }
 }
 
-inline std::string test_manifest_json(const nil_module &module) {
+inline std::string test_manifest_json(const nil_module &module,
+                                      const service_report_index *services = nullptr) {
   validate_test_cases(module);
   std::ostringstream out;
   out << "{\"schema\":\"nil.tests.v1\",\"tests\":[";
@@ -76,6 +65,7 @@ inline std::string test_manifest_json(const nil_module &module) {
         << ",\"function\":" << test_json_string(test.function)
         << ",\"file\":" << test_json_string(test.file)
         << ",\"line\":" << test.line;
+    if (services) out << ",\"serviceReport\":" << services->json(test.function);
     if (!test.bounds.empty()) {
       out << ",\"bounds\":[";
       for (std::size_t i = 0; i < test.bounds.size(); ++i)

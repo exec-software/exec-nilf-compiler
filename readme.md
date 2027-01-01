@@ -32,6 +32,11 @@ reports the bounds. `niltest` runs, reduces and replays examples. Use
 [`--test-clock-ms`](docs/design/NIL-0302-test-clock.md) with `--test`
 or `--test-list` to fix wall time for one build.
 
+Run [`nilcompiler --services`](docs/design/NIL-0303-test-providers.md) to
+trace named services from `main`. Add `--services` to `--test-list` for paths
+from each test. Select a checked `@test_provider` with `--test-provider NAME`
+on a test build. The service's original contracts apply to the selected body.
+
 The native backend can emit one freestanding function for x86-64 ELF or
 macOS Mach-O. [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
 describes the signature and dependency checks. [NIL-0237](docs/design/NIL-0237-darwin-freestanding-export.md)

@@ -1006,6 +1006,8 @@ std::shared_ptr<ast_decl> parser::parse_declaration() {
     if (check(token_kind::fn_kw) || check(token_kind::function_kw)) break;
     if (annotation.has_name("effects"))
       add_error_at_line(annotation.line, "Effect limits require a free function declaration");
+    if (annotation.has_name("service") || annotation.has_name("test_provider"))
+      add_error_at_line(annotation.line, "Service annotations require a module-level function");
     if (annotation.has_name("generate") && !check(token_kind::test_kw) &&
         !check(token_kind::example_kw) && !check(token_kind::property_kw))
       add_error_at_line(annotation.line, "@generate requires a module-level @test function");
@@ -1595,6 +1597,8 @@ parser::parse_function_declaration(visibility_kind vis, bool is_abstract,
       if (check(token_kind::annotation)) {
         if (peek().lexeme == "@effects")
           add_error(peek(), "Effect limits must precede the function declaration");
+        if (peek().lexeme == "@service" || peek().lexeme == "@test_provider")
+          add_error(peek(), "Service annotations must precede a module-level function");
         std::string ann_str = advance().lexeme; // consume '@name'
         if (match(token_kind::left_paren)) {
           ann_str += "(";
@@ -2092,6 +2096,8 @@ std::shared_ptr<ast_stmt> parser::parse_statement() {
   for (const auto &annotation : stmt_annotations) {
     if (annotation.has_name("effects"))
       add_error_at_line(annotation.line, "Effect limits cannot annotate a statement");
+    if (annotation.has_name("service") || annotation.has_name("test_provider"))
+      add_error_at_line(annotation.line, "Service annotations require a module-level function");
     if (annotation.has_name("generate") && !check(token_kind::test_kw) &&
         !check(token_kind::example_kw) && !check(token_kind::property_kw))
       add_error_at_line(annotation.line, "@generate requires a module-level @test function");
@@ -5244,6 +5250,9 @@ parser::parse_class_declaration(visibility_kind visibility, bool is_abstract) {
 
     const token annotation_start = peek();
     const auto member_annotations = parse_leading_annotations();
+    for (const auto &annotation : member_annotations)
+      if (annotation.has_name("service") || annotation.has_name("test_provider"))
+        add_error_at_line(annotation.line, "Service annotations require a module-level function");
 
     // Parse fields or methods
     // Methods may be prefixed by a visibility modifier (pub) and then by
