@@ -177,7 +177,8 @@ private:
   compiler_features features_;
   bool requires_feature_check_ = false;
   bool requires_proof_check_ = false;
-  void check_test_annotations(const std::vector<ast_annotation> &annotations, int line);
+  void check_test_annotations(const std::vector<ast_annotation> &annotations, int line,
+                              bool test_function = false);
   void check_test_target(const ast_decl &declaration);
   symbol_table symbols_;
   std::vector<diagnostic> diagnostics_;

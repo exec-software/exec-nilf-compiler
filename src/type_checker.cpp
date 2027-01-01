@@ -4,6 +4,7 @@
  * See the LICENSE file in the project root for license terms.
  */
 #include "type_checker.hpp"
+#include "test_generation.hpp"
 #include "authoring.hpp"
 #include "expression_rewriter.hpp"
 #include "definite_assignment.hpp"
@@ -2923,6 +2924,11 @@ void type_checker::check_test_target(const ast_decl &declaration) {
         declaration.kind != ast_node_kind::test_block_node)
       add_error(annotation.line ? annotation.line : declaration.line,
           "@test can only annotate functions or test blocks");
+    if (annotation.has_name("generate") &&
+        declaration.kind != ast_node_kind::function_decl_node &&
+        declaration.kind != ast_node_kind::test_block_node)
+      add_error(annotation.line ? annotation.line : declaration.line,
+          "@generate requires a module-level @test function");
     if (annotation.has_name("if_test_mode") &&
         declaration.kind != ast_node_kind::function_decl_node)
       add_error(annotation.line ? annotation.line : declaration.line,
@@ -2930,13 +2936,13 @@ void type_checker::check_test_target(const ast_decl &declaration) {
   }
 }
 
-void type_checker::check_test_annotations(const std::vector<ast_annotation> &annotations, int line) {
+void type_checker::check_test_annotations(const std::vector<ast_annotation> &annotations,
+                                          int line, bool test_function) {
   bool suite = false;
   for (const auto &annotation : annotations) {
-    if (annotation.has_name("generate") ||
-        annotation.has_name("property"))
+    if ((!test_function && annotation.has_name("generate")) || annotation.has_name("property"))
       add_error(annotation.line ? annotation.line : line,
-          "Property generators are not supported by niltest; write deterministic test cases");
+          "Property generators require @generate on a module-level @test function");
     if (!annotation.has_name("suite")) continue;
     if (suite) add_error(line, "A test may specify only one suite");
     suite = true;
@@ -2958,7 +2964,7 @@ void type_checker::visit(ast_test_block &p) {
   diagnostic_source_scope source_scope(diagnostic_source_file_, p.source_file);
   check_test_annotations(p.annotations, p.line);
   if (p.type == test_type::property || !p.generators.empty())
-    add_error(p.line, "Property generators are not supported by niltest; write deterministic test cases");
+    add_error(p.line, "Property generators require @generate on a module-level @test function");
   symbols_.enter_scope();
   const auto saved_return = current_function_return_type_;
   current_function_return_type_ = type_void;
@@ -2980,7 +2986,7 @@ void type_checker::visit(ast_inline_test_stmt &s) {
   if (s.test) {
     check_test_annotations(s.test->annotations, s.line);
     if (s.test->type == test_type::property || !s.test->generators.empty())
-      add_error(s.line, "Property generators are not supported by niltest; write deterministic test cases");
+      add_error(s.line, "Property generators require @generate on a module-level @test function");
     if (s.test->body) s.test->body->accept(*this);
   }
   symbols_.leave_scope();
@@ -3572,12 +3578,29 @@ void type_checker::visit(ast_function_decl &p) {
     add_error(p.line, "Attached tests on methods are not supported; use a module-level test and construct the receiver explicitly");
   p.checked_test_function = false;
   const auto test_errors_before = diagnostics_.size();
-  check_test_annotations(p.annotations, p.line);
   const bool test_function = std::any_of(p.annotations.begin(), p.annotations.end(),
       [](const auto &a) { return a.has_name("test"); });
-  if (test_function && (!p.params.empty() || !p.generic_params.empty() ||
-      resolve_type(p.return_type.value_or("void")).name != "void" || !p.body || current_class_name_))
-    add_error(p.line, "@test requires a module-level, zero-argument, non-generic function returning void with a body");
+  check_test_annotations(p.annotations, p.line, test_function);
+  if (test_function) {
+    const auto bounds = test_generation_bounds(p.annotations);
+    const bool invalid_function = !p.generic_params.empty() ||
+        resolve_type(p.return_type.value_or("void")).name != "void" || !p.body || current_class_name_;
+    if (!bounds)
+      add_error(p.line, "Specify one @generate with 1 to 8 positional decimal bounds from 1 to 2147483647");
+    else if (bounds->empty()) {
+      if (invalid_function || !p.params.empty())
+        add_error(p.line, "@test requires a module-level, zero-argument, non-generic function returning void with a body");
+    } else {
+      if (invalid_function)
+        add_error(p.line, "@generate requires a module-level, non-generic @test function returning void with a body");
+      if (bounds->size() != p.params.size())
+        add_error(p.line, "@generate requires exactly one exclusive upper bound per parameter");
+      for (const auto &param : p.params)
+        if (!param.type_name || param.is_ref || param.is_variadic || param.default_value ||
+            resolve_type(*param.type_name).name != "i64")
+          add_error(param.line, "@generate requires mandatory by-value i64 parameters (Matrix number)");
+    }
+  }
   std::size_t native_dispatch_annotations = 0;
   for (const auto &annotation : p.annotations) {
     if (annotation.name == "intrinsic" || annotation.name == "@intrinsic" ||

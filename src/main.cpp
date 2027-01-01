@@ -36,6 +36,7 @@
 #include "submission_session_cli.hpp"
 #include "parser.hpp"
 #include "type_checker.hpp"
+#include "test_clock.hpp"
 #include "test_harness.hpp"
 #include "executable_context.hpp"
 #include "secure_file_io.hpp"
@@ -408,8 +409,9 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  nilcompiler --import-nydata-compiler <legacy.nydata>\n"
       << "\nOptions:\n"
       << "  -o, --out, --output <path>     Set the output path\n"
-      << "  --test                         Build an isolated-test entry point; run with one test ID\n"
+      << "  --test                         Build a test harness accepting a test ID and any generated inputs\n"
       << "  --test-list                    List checked tests; no output artifact or execution\n"
+      << "  --test-clock-ms N              Fix Unix wall time in milliseconds for --test or --test-list\n"
       << "  --bundle[=true]                Bundle NIL with nilinterpreter "
          "(default)\n"
       << "  --no-bundle, --bundle=false    Emit a standalone NIL file\n"
@@ -839,6 +841,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   bool emit_library = false;
   bool compile_tests = false;
   bool list_tests = false;
+  std::optional<std::int64_t> test_clock_ms;
   bool use_native = false;
   bool use_jit = false;
   bool no_stdlib = false;
@@ -910,6 +913,16 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       }
       compile_tests = a == "--test";
       list_tests = a == "--test-list";
+    } else if (a == "--test-clock-ms") {
+      if (test_clock_ms) {
+        std::cerr << "Error: --test-clock-ms was provided more than once\n";
+        return 1;
+      }
+      if (i + 1 >= argc || !(test_clock_ms = ny::parse_test_clock_ms(argv[++i]))) {
+        std::cerr << "Error: --test-clock-ms requires decimal Unix milliseconds from "
+                     "0 to 9223372036854775807 without a sign or leading zeros\n";
+        return 1;
+      }
     } else if (a == "--native") {
       use_native = true;
     } else if (a == "--debug-info") {
@@ -987,6 +1000,11 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     } else {
       input_paths.emplace_back(a);
     }
+  }
+
+  if (test_clock_ms && !compile_tests && !list_tests) {
+    std::cerr << "Error: --test-clock-ms requires --test or --test-list\n";
+    return 1;
   }
 
   if (cfg_target && (bundle_output || use_native || use_jit || emit_library || compile_tests || list_tests)) {
@@ -2215,6 +2233,7 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
         if (codegen_diags.empty()) std::cerr << "Test code generation failed\n";
         return 1;
       }
+      if (test_clock_ms) ny::apply_test_clock(*test_nil_module, *test_clock_ms);
       if (list_tests) {
         std::cout << ny::test_manifest_json(*test_nil_module);
         return std::cout ? 0 : 1;

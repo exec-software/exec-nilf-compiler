@@ -999,12 +999,16 @@ std::shared_ptr<ast_decl> parser::parse_text_pattern_declaration(visibility_kind
 std::shared_ptr<ast_decl> parser::parse_declaration() {
   const auto collected_annotations = parse_leading_annotations();
   const auto visibility = parse_visibility_modifier();
-  // Reject misplaced effect promises before any compatibility path can
-  // discard the annotations or synthesize a function for a statement.
+  // Reject misplaced annotations before any compatibility path can
+  // discard them or synthesize a function for a statement. Test blocks
+  // retain their annotations for the shared test-mode checker.
   for (const auto &annotation : collected_annotations) {
-    if (!annotation.has_name("effects")) continue;
-    if (!check(token_kind::fn_kw) && !check(token_kind::function_kw))
+    if (check(token_kind::fn_kw) || check(token_kind::function_kw)) break;
+    if (annotation.has_name("effects"))
       add_error_at_line(annotation.line, "Effect limits require a free function declaration");
+    if (annotation.has_name("generate") && !check(token_kind::test_kw) &&
+        !check(token_kind::example_kw) && !check(token_kind::property_kw))
+      add_error_at_line(annotation.line, "@generate requires a module-level @test function");
   }
 
   // Handle `end module` or stray `end` tokens which may appear in some
@@ -2085,9 +2089,13 @@ parser::parse_module_declaration(visibility_kind vis) {
 
 std::shared_ptr<ast_stmt> parser::parse_statement() {
   const auto stmt_annotations = parse_leading_annotations();
-  for (const auto &annotation : stmt_annotations)
+  for (const auto &annotation : stmt_annotations) {
     if (annotation.has_name("effects"))
       add_error_at_line(annotation.line, "Effect limits cannot annotate a statement");
+    if (annotation.has_name("generate") && !check(token_kind::test_kw) &&
+        !check(token_kind::example_kw) && !check(token_kind::property_kw))
+      add_error_at_line(annotation.line, "@generate requires a module-level @test function");
+  }
   if (!stmt_annotations.empty() && ny::is_debug_enabled()) {
     // Log for debugging; later phases will pick up annotations from the AST
     // or symbol table when we add those fields.

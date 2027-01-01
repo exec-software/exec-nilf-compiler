@@ -4,6 +4,7 @@
  * See the LICENSE file in the project root for license terms.
  */
 #include "codegen.hpp"
+#include "test_generation.hpp"
 #include "nil_import.hpp"
 #include "image_bgr24.hpp"
 #include "array_intrinsic.hpp"
@@ -6766,8 +6767,8 @@ static std::string emit_test_body_wrapper(codegen &cg, nil_module &mod,
       std::any_of(test.annotations.begin(), test.annotations.end(), [](const auto &annotation) {
         return annotation.has_name("generate") || annotation.has_name("property");
       })) {
-    cg.reject_codegen_construct(test.line, "property generators are not supported by niltest",
-        "write deterministic test cases");
+    cg.reject_codegen_construct(test.line, "Property generators cannot annotate a test block",
+        "use @generate on a module-level @test function");
     return "";
   }
   if (!test.checked_test) {
@@ -7254,7 +7255,7 @@ codegen::assemble_module(const ast_program &program,
       const bool declared_test = std::any_of(fn_decl.annotations.begin(), fn_decl.annotations.end(),
           [](const auto &annotation) { return annotation.has_name("test"); });
       if (options_.mode == build_mode::test_mode && declared_test && !fn_decl.checked_test_function) {
-        reject_codegen_construct(fn_decl.line, "test functions require a checked zero-argument, non-generic void signature",
+        reject_codegen_construct(fn_decl.line, "test functions require a checked signature and generator bounds",
             "fix test function diagnostics before generating NIL");
         continue;
       }
@@ -7323,8 +7324,15 @@ codegen::assemble_module(const ast_program &program,
           fn.is_test = true;
           if (options_.mode == build_mode::test_mode) {
             const auto id = test_identity(fn.source_file, fn.source_line, current_module, fn_decl.name);
+            auto bounds = test_generation_bounds(fn_decl.annotations);
+            if (!bounds || bounds->size() != fn.params.size()) {
+              reject_codegen_construct(fn_decl.line, "test generator bounds do not match the checked signature",
+                                       "specify one @generate bound per i64 parameter");
+              continue;
+            }
             add_test_case(*this, *mod, {"niltest-" + id, fn_decl.name,
-                test_suite(fn_decl.annotations, current_module), "unit", fn.name, fn.source_file, fn.source_line});
+                test_suite(fn_decl.annotations, current_module), bounds->empty() ? "unit" : "property",
+                fn.name, fn.source_file, fn.source_line, std::move(*bounds)});
           }
         }
       }

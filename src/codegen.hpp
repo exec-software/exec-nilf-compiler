@@ -173,6 +173,8 @@ struct nil_embedded_source {
 struct nil_test_case {
   std::string id, name, suite, kind, function, file;
   int line = 0;
+  // Positional exclusive upper bounds for generated i64 inputs.
+  std::vector<std::int64_t> bounds{};
 };
 
 struct nil_module {
