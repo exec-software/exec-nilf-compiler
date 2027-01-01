@@ -431,6 +431,11 @@ if(BUILD_TESTING)
                 --nilstd "${CMAKE_CURRENT_SOURCE_DIR}/../nilstd/src")
         set_tests_properties(matrix.expression-joins PROPERTIES LABELS "matrix;routes;rc" TIMEOUT 180)
     endif()
+    add_executable(nil_pattern_preflight_tests tests/pattern_preflight.cpp)
+    target_link_libraries(nil_pattern_preflight_tests PRIVATE nilruntime)
+    target_include_directories(nil_pattern_preflight_tests PRIVATE src)
+    add_test(NAME nil.pattern-engine-preflight COMMAND nil_pattern_preflight_tests)
+    set_tests_properties(nil.pattern-engine-preflight PROPERTIES LABELS "runtime;patterns")
     # Exercise the same contracts as nil.pattern-engine in an ordinary hosted build.
     if(NOT NIL_PATTERN_NO_CACHE)
         add_executable(nil_uncached_pattern_tests
