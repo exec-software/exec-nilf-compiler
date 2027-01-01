@@ -462,6 +462,7 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  --associated-types, --no-associated-types  Allow trait type declarations and bindings\n"
       << "  --trait-defaults, --no-trait-defaults      Allow default trait method bodies\n"
       << "  --effects, --no-effects                    Allow checked scalar effect limits\n"
+      << "  --refinements, --no-refinements            Allow checked integer ranges on records\n"
       << "  --proofs, --no-proofs                      Allow checked proof obligations\n"
       << "  --pattern-loops, --no-pattern-loops        Allow pattern matching in loops\n"
       << "\nBy default, a non-native build creates a bundled executable; an "

@@ -37,6 +37,11 @@ trace named services from `main`. Add `--services` to `--test-list` for paths
 from each test. Select a checked `@test_provider` with `--test-provider NAME`
 on a test build. The service's original contracts apply to the selected body.
 
+Use [`@range(0, 4096, "try_length")`](docs/design/NIL-0307-integer-ranges.md)
+on a record with one `i64` field. Direct construction checks integer
+constants. Import `nil.std.core` to use the generated `try_length` with
+runtime input. `--no-refinements` rejects these declarations.
+
 The native backend can emit one freestanding function for x86-64 ELF or
 macOS Mach-O. [NIL-0236](docs/design/NIL-0236-freestanding-export.md)
 describes the signature and dependency checks. [NIL-0237](docs/design/NIL-0237-darwin-freestanding-export.md)

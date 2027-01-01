@@ -59,6 +59,7 @@ set(NILCOMPILER_CORE_SOURCES
     src/qr_png.cpp
     src/preprocessor.cpp
     src/type_checker.cpp
+    src/integer_ranges.cpp
     src/trait_members.cpp
     src/trait_default.cpp
     src/proof_check.cpp

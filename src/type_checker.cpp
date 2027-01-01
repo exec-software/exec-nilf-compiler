@@ -635,6 +635,7 @@ bool type_checker::check(ast_program &program, proof_record *record,
   // must never be remembered process-wide or across reused checker instances.
   *this = type_checker(collect_semantics_, completion_request_, signature_request_);
   features_ = features;
+  prepare_integer_ranges(program);
   if (lower_authoring(program, [&](int line, const std::string &message) {
         add_error(line, message);
       })) requires_feature_check_ = true;
@@ -1284,9 +1285,10 @@ bool type_checker::are_types_compatible(const type_info &t1,
                                t2.name.find("array<i64>") != std::string::npos))
     return resolve_type(t1.name).name == resolve_type(t2.name).name;
 
-  // Aggregate/function containers holding classes are invariant. In
-  // particular a single-letter class name must not become a generic wildcard.
-  if (type_contains_class(t1.name) || type_contains_class(t2.name))
+  // Keep classes and refined records invariant in containers and callbacks.
+  // A single-letter name must not become a generic wildcard.
+  if (type_contains_class(t1.name) || type_contains_class(t2.name) ||
+      type_contains_refinement(t1.name) || type_contains_refinement(t2.name))
     return resolve_type(t1.name).name == resolve_type(t2.name).name;
 
   // Tuple storage shapes are invariant. Literal construction can convert
@@ -1642,8 +1644,8 @@ bool type_checker::valid_dynamic_type(const std::string &written, bool allow_any
   return true;
 }
 
-// An aggregate with a dynamic slot cannot use the historical zero-filled
-// default. Traverse nominal fields as well as structural tuple/array types;
+// A dynamic slot or checked integer cannot use the zero-filled default.
+// Even when zero is in range, construction must be explicit. Traverse nominal fields as well as structural tuple/array types;
 // pointer targets are separate storage with their existing lifetime contract.
 bool type_checker::type_requires_dynamic_initialization(const std::string &written) {
   std::set<std::string> active;
@@ -1665,7 +1667,9 @@ bool type_checker::type_requires_dynamic_initialization(const std::string &writt
       return contains(instantiate_generic_type(field.type_name, substitutions));
     };
     if (symbol->defining_node->kind == ast_node_kind::struct_decl_node) {
-      for (const auto &field : static_cast<const ast_struct_decl &>(*symbol->defining_node).fields)
+      const auto &decl = static_cast<const ast_struct_decl &>(*symbol->defining_node);
+      if (integer_ranges_.count(&decl)) return true;
+      for (const auto &field : decl.fields)
         if (field_contains(field)) return true;
     } else if (symbol->defining_node->kind == ast_node_kind::class_decl_node) {
       for (const auto &field : class_fields(*symbol, 0))
@@ -1823,24 +1827,27 @@ std::optional<bool> type_checker::check_enum_constructor(
   auto fields = enum_payload_fields(*variant);
   for (auto &field : fields)
     field = instantiate_generic_type(field, substitutions);
-  // Check both arms of Result<Class, Error>, including the non-class arm.
+  // Propagate a nominal destination even to a variant with no such payload.
   // Existing containers still require identical types at assignment.
-  const bool class_context = type_contains_class(target);
+  const bool invariant_context = type_contains_class(target) || type_contains_refinement(target);
   // Even a non-generic enum can carry a managed field. Give fresh tuple
   // and array literals the same context as an ordinary typed argument.
   const bool managed_payload = std::any_of(fields.begin(), fields.end(), [&](const auto &field) {
     const auto type = resolve_type(field).name;
     return type.find("anything") != std::string::npos || type_contains_class(type) ||
+           type_contains_refinement(type) ||
            type_contains_tuple(type) || parse_generic_type_string(type).base_name == "array";
   });
   // Payload count is a property of the declaration even for scalar-only
   // variants. Do not emit a count that contradicts the selected schema.
-  if (!class_context && !managed_payload && (!call || fields.size() == call->args.size()))
+  if (!invariant_context && !managed_payload && (!call || fields.size() == call->args.size()))
     return std::nullopt;
-  if (class_context) {
+  if (invariant_context) {
     requires_feature_check_ = true;
     if (declaration.generic_params.size() != parts.type_args.size()) {
-      add_error(value.line, "Class-bearing enum constructor requires a complete destination type");
+      add_error(value.line, type_contains_refinement(target)
+          ? "Range-bearing enum constructor requires a complete destination type"
+          : "Class-bearing enum constructor requires a complete destination type");
       return false;
     }
     if (call && !call->type_args.empty()) {
@@ -1868,7 +1875,7 @@ std::optional<bool> type_checker::check_enum_constructor(
       return false;
     }
   }
-  if (!class_context) return std::nullopt;
+  if (!invariant_context) return std::nullopt;
   value.inferred_type = target;
   return true;
 }
@@ -3050,6 +3057,19 @@ void type_checker::visit(ast_program &p) {
     }
     const auto qualified = declaration_module.empty() ? name : declaration_module + "::" + name;
     const auto [previous, inserted] = declaration_owners.emplace(qualified, declaration.get());
+    const auto ranged = [&](const ast_decl *d) {
+      if (d->kind == ast_node_kind::function_decl_node)
+        return static_cast<const ast_function_decl *>(d)->generated_range_constructor;
+      return d->kind == ast_node_kind::struct_decl_node &&
+          integer_ranges_.count(static_cast<const ast_struct_decl *>(d)) != 0;
+    };
+    if (!inserted && previous->second != declaration.get() &&
+        (ranged(declaration.get()) || ranged(previous->second))) {
+      diagnostic_source_scope source_scope(diagnostic_source_file_, declaration->source_file);
+      add_error(declaration->line, "Duplicate declaration involving @range name '" + qualified + "'");
+      declaration_conflict = true;
+      continue;
+    }
     if (!inserted && declaration->kind == ast_node_kind::function_decl_node &&
         previous->second->kind == declaration->kind &&
         (static_cast<const ast_function_decl &>(*declaration).has_contract() ||
@@ -3955,7 +3975,7 @@ void type_checker::visit(ast_variable_decl &p) {
     if (!p.initializer && !checking_tuple_binding_ && type_requires_dynamic_initialization(var_type_name)) {
       p.rejected_dynamic_initializer = true;
       add_error(p.line, "Binding of type '" + var_type_name +
-          "' requires an initial value for its anything storage; use an explicit Option.None for absence");
+          "' requires an initial value, use an explicit Option.None for absence");
     }
 
     // std::cerr << "[type_checker] visit(variable_decl): var='" << p.name
@@ -4055,6 +4075,14 @@ void type_checker::visit(ast_variable_decl &p) {
   }
   if (auto *binding = symbols_.lookup_mut(var_name);
       binding && binding->defining_node == &p) {
+    // Hivemind also materializes graph literals in immutable locals. Track
+    // the resolved binding so a same-named variable never inherits its value.
+    if (!integer_ranges_.empty() && !p.is_mut && p.initializer && current_function_return_type_ &&
+        (canonical_variable_type == "i64" || canonical_variable_type == "i32")) {
+      if (const auto value = range_constant(p.initializer.get());
+          value && (canonical_variable_type == "i64" || (*value >= INT32_MIN && *value <= INT32_MAX)))
+        constant_integers_[&p] = *value;
+    }
     binding->checked_callable_parameters.reset();
     // Structural function types do not declare labels. An immutable local
     // may retain its initializer's proven names; mutable or externally
@@ -5076,6 +5104,10 @@ void type_checker::visit(ast_struct_literal_expr &e) {
         generic_subs[struct_decl->generic_params[i].name] = parts.type_args[i];
       }
     }
+
+    if (integer_ranges_.count(struct_decl) && !guarded_range_literals_.count(&e) &&
+        e.fields.size() == 1)
+      check_range_value(*struct_decl, e.fields.front().second.get(), e.line);
 
     // A struct literal is a complete construction, not a sparse update.  Keep
     // the validation here (in addition to native backend hardening) so every
@@ -6376,6 +6408,22 @@ void type_checker::check_call(ast_call_expr &e, const std::vector<type_info> *ch
       std::map<std::string, std::string> substitutions;
       for (std::size_t i = 0; i < declaration.generic_params.size() && i < e.type_args.size(); ++i)
         substitutions[declaration.generic_params[i].name] = e.type_args[i];
+      if (integer_ranges_.count(&declaration)) {
+        if (!is_symbol_visible(owner, current_module_.value_or("")))
+          add_error(e.line, "Record '" + type + "' is private to its module");
+        if (e.args.size() != 1 || !e.type_args.empty() ||
+            (!e.argument_names.empty() && (e.argument_names.size() != 1 ||
+             (!e.argument_names.front().empty() && e.argument_names.front() != declaration.fields.front().name))))
+          add_error(e.line, "A ranged record requires exactly one value for its declared field");
+        else
+          check_range_value(declaration, e.args.front().get(), e.line);
+        // Positional construction is emitted from the callee spelling.
+        // A type or module alias must select the same schema as a literal.
+        static_cast<ast_identifier_expr &>(*e.callee).name = type;
+        last_expr_type_ = resolve_type(type);
+        e.inferred_type = last_expr_type_->name;
+        return;
+      }
       bool dynamic_fields = false;
       for (const auto &field : declaration.fields)
         dynamic_fields = dynamic_fields ||
@@ -8426,6 +8474,9 @@ void type_checker::visit(ast_assignment_expr &e) {
         if (type_symbol->defining_node->kind == ast_node_kind::struct_decl_node) {
           const auto &decl = static_cast<const ast_struct_decl &>(
               *type_symbol->defining_node);
+          if (integer_ranges_.count(&decl))
+            add_error(e.line, "The field of ranged record '" + decl.name +
+                "' is immutable, replace the whole value instead");
           fields = &decl.fields;
           parameters = &decl.generic_params;
         } else if (type_symbol->defining_node->kind ==
@@ -10880,7 +10931,7 @@ void type_checker::visit(ast_allocate_expr &e) {
 
   if (type_requires_dynamic_initialization(target_type.name)) {
     const std::string message = "Allocate cannot create uninitialized '" + target_type.name +
-        "' storage containing anything; construct initialized values in an array instead";
+        "' storage, construct initialized values in an array instead";
     add_error(e.line, message);
     e.rejected_dynamic_operation = message;
   }

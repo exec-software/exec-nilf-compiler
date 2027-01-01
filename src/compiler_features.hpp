@@ -18,6 +18,7 @@ struct compiler_features {
   bool proofs = true;
   bool effects = true;
   bool pattern_loops = true;
+  bool refinements = true;
   std::set<std::string> cfg_features;
 };
 
@@ -41,6 +42,8 @@ inline bool parse_compiler_feature(std::string_view option, compiler_features &f
     features.branch_ownership = option == "--branch-ownership";
   else if (option == "--effects" || option == "--no-effects")
     features.effects = option == "--effects";
+  else if (option == "--refinements" || option == "--no-refinements")
+    features.refinements = option == "--refinements";
   else if (option == "--proofs" || option == "--no-proofs")
     features.proofs = option == "--proofs";
   else if (option == "--pattern-loops" || option == "--no-pattern-loops")

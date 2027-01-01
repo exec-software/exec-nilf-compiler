@@ -499,6 +499,8 @@ struct ast_function_decl : public ast_decl {
   // Parser-only carrier for a statement awaiting entry-point selection.
   // A source function with a similar spelling must remain an ordinary function.
   bool scratch_statement = false;
+  // Compiler-created helper. Rebuild it from the declaration on each check.
+  bool generated_range_constructor = false;
   std::optional<effect_limit> declared_effects;
   bool checked_effects = false;
   // Set only on an inherited method. An empty string denotes the root module.

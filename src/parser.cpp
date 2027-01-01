@@ -921,6 +921,16 @@ std::vector<ast_annotation> parser::parse_leading_annotations() {
           break;
         }
         const auto current = advance();
+        // As in Matrix, validate the signed scalar rather than the positive
+        // magnitude of INT64_MIN. An infix subtraction is not a literal.
+        if (current.kind == token_kind::number_literal && pos_ >= 3 &&
+            tokens_[pos_ - 2].kind == token_kind::minus &&
+            (tokens_[pos_ - 3].kind == token_kind::left_paren ||
+             tokens_[pos_ - 3].kind == token_kind::comma ||
+             tokens_[pos_ - 3].kind == token_kind::equal) &&
+            is_integer_minimum_magnitude(current.lexeme))
+          integer_boundaries_.emplace(pos_ - 1,
+              std::make_shared<ast_number_literal>("-" + current.lexeme, current.line));
         const bool atom = !current.lexeme.empty() &&
             (current.kind == token_kind::string_literal ||
              std::isalnum(static_cast<unsigned char>(current.lexeme.front())) ||
@@ -1003,6 +1013,8 @@ std::shared_ptr<ast_decl> parser::parse_declaration() {
   // discard them or synthesize a function for a statement. Test blocks
   // retain their annotations for the shared test-mode checker.
   for (const auto &annotation : collected_annotations) {
+    if (annotation.has_name("range") && !check(token_kind::struct_kw))
+      add_error_at_line(annotation.line, "@range requires a module-level struct");
     if (check(token_kind::fn_kw) || check(token_kind::function_kw)) break;
     if (annotation.has_name("effects"))
       add_error_at_line(annotation.line, "Effect limits require a free function declaration");
@@ -1595,6 +1607,8 @@ parser::parse_function_declaration(visibility_kind vis, bool is_abstract,
       // Handle annotations inside VB-style function bodies (e.g. @intrinsic("..."))
       // These are not statements — parse them and attach to the function node.
       if (check(token_kind::annotation)) {
+        if (peek().lexeme == "@range")
+          add_error(peek(), "@range requires a module-level struct");
         if (peek().lexeme == "@effects")
           add_error(peek(), "Effect limits must precede the function declaration");
         if (peek().lexeme == "@service" || peek().lexeme == "@test_provider")
@@ -2094,6 +2108,8 @@ parser::parse_module_declaration(visibility_kind vis) {
 std::shared_ptr<ast_stmt> parser::parse_statement() {
   const auto stmt_annotations = parse_leading_annotations();
   for (const auto &annotation : stmt_annotations) {
+    if (annotation.has_name("range"))
+      add_error_at_line(annotation.line, "@range requires a module-level struct");
     if (annotation.has_name("effects"))
       add_error_at_line(annotation.line, "Effect limits cannot annotate a statement");
     if (annotation.has_name("service") || annotation.has_name("test_provider"))
@@ -5251,7 +5267,9 @@ parser::parse_class_declaration(visibility_kind visibility, bool is_abstract) {
     const token annotation_start = peek();
     const auto member_annotations = parse_leading_annotations();
     for (const auto &annotation : member_annotations)
-      if (annotation.has_name("service") || annotation.has_name("test_provider"))
+      if (annotation.has_name("range"))
+        add_error_at_line(annotation.line, "@range requires a module-level struct");
+      else if (annotation.has_name("service") || annotation.has_name("test_provider"))
         add_error_at_line(annotation.line, "Service annotations require a module-level function");
 
     // Parse fields or methods

@@ -5,6 +5,7 @@
 #include "compiler_features.hpp"
 #include "proof_check.hpp"
 #include "semantic_index.hpp"
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
@@ -353,6 +354,17 @@ private:
   std::map<const ast_function_decl *, std::vector<const ast_function_decl *>> effect_callees_;
   bool has_preconditions_ = false;
   bool has_array_contracts_ = false;
+  struct integer_range {
+    std::int64_t minimum, maximum;
+    std::string constructor;
+  };
+  std::map<const ast_struct_decl *, integer_range> integer_ranges_;
+  std::set<const ast_struct_literal_expr *> guarded_range_literals_;
+  std::map<const ast_node *, std::int64_t> constant_integers_;
+  void prepare_integer_ranges(ast_program &program);
+  bool type_contains_refinement(const std::string &type);
+  std::optional<std::int64_t> range_constant(const ast_expr *value);
+  void check_range_value(const ast_struct_decl &record, const ast_expr *value, int line);
   ast_function_decl *proof_owner_ = nullptr;
   std::vector<ast_while_stmt *> invariant_loops_;
   proof_calls proof_calls_;
