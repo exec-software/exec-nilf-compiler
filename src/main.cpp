@@ -452,7 +452,7 @@ static void print_usage(std::ostream &out = std::cerr) {
       << "  --list-targets                 Print object profiles and available LLVM backends as JSON\n"
       << "  --general-regs-only           Restrict Anomalous objects to integer registers\n"
       << "  --emit-object                  Emit one target object without linking. Requires --cfg-target and -o\n"
-      << "  --cfg-target=OS/ARCH           Select source for analysis, --faults, loose NIL or --emit-object\n"
+      << "  --cfg-target=OS/ARCH           Select source for analysis, --faults, --test-list, loose NIL or --emit-object\n"
       << "  --cfg-feature=NAME             Enable a named source feature (repeatable)\n"
       << "  --no-typecheck                 Continue after type errors unless proof or feature checks are required\n"
       << "  --to-nildata <path>            Convert strict JSON to NILData 1 on stdout\n"
@@ -1102,8 +1102,8 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
       unmanaged = true;
       no_context_registration = true;
     }
-  } else if (cfg_target && !report_faults && (bundle_output || use_native || use_jit || emit_library || compile_tests || list_tests)) {
-    std::cerr << "Error: --cfg-target requires --analyze, --faults, --emit-object or executable NIL with --no-bundle\n";
+  } else if (cfg_target && !report_faults && !list_tests && (bundle_output || use_native || use_jit || emit_library)) {
+    std::cerr << "Error: --cfg-target requires --analyze, --faults, --test-list, --emit-object or executable NIL with --no-bundle\n";
     return 1;
   }
 
@@ -1120,9 +1120,10 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
   // Share the input recorder only. An analysis session changes test
   // handling and source limits and stops before code generation.
   std::optional<ny::source_dependencies> binary_inputs;
-  std::optional<ny::source_dependencies> object_inputs;
+  std::optional<ny::source_dependencies> protected_inputs;
   ny::source_dependencies *inputs = analysis;
-  if (emit_object) inputs = &object_inputs.emplace();
+  const bool loose_harness = compile_tests && !bundle_output && !use_native && !use_jit;
+  if (emit_object || loose_harness) inputs = &protected_inputs.emplace();
   if (dependency_report) {
     if (analysis || !emit_binary_nil || bundle_output || use_native || use_jit ||
         emit_library || compile_tests || list_tests || skip_typecheck ||
@@ -1992,17 +1993,18 @@ static int compile_main(int argc, char *argv[], ny::analysis_session *analysis) 
     }
   }
 
-  if (object_inputs) {
+  if (protected_inputs) {
+    const char *operation = emit_object ? "--emit-object" : "--test";
     // The unit list omits preprocessor includes, inline graphs and binary
     // containers. Check the same files the dependency recorder consumed.
-    if (!object_inputs->dependencies_consistent) {
-      std::cerr << "Error: --emit-object could not verify all source inputs\n";
+    if (!protected_inputs->dependencies_consistent) {
+      std::cerr << "Error: " << operation << " could not verify all source inputs\n";
       return 1;
     }
-    for (const auto &input : object_inputs->dependencies) {
+    for (const auto &input : protected_inputs->dependencies) {
       std::error_code error;
       if (std::filesystem::equivalent(input.first, output_path, error)) {
-        std::cerr << "Error: --emit-object destination is a source input\n";
+        std::cerr << "Error: " << operation << " destination is a source input\n";
         return 1;
       }
     }

@@ -38,12 +38,13 @@ struct GMenu; struct GMenuModel; struct GMenuItem; struct GAction; struct GSimpl
 struct GVariant; struct GActionMap; struct GActionGroup; struct GtkEventController; struct GtkShortcut;
 struct GtkNativeDialog; struct GtkFileChooser; struct GtkFileFilter; struct GFile;
 struct GdkDisplay; struct GdkClipboard; struct GAsyncResult; struct GParamSpec;
+using SourceCallback = int (*)(void *);
 using AsyncCallback = void (*)(void *, GAsyncResult *, void *);
 // Values of the toolkit's public enumerations.
 constexpr unsigned no_position = 0xffffffffu;
 constexpr int accessible_label = 4, purpose_password = 8, modal_with_parent = 3;
 constexpr int message_info = 0, message_question = 2, buttons_ok = 1, buttons_ok_cancel = 5;
-constexpr int response_accept = -3, response_ok = -5, chooser_open = 0, chooser_save = 1, phase_capture = 1;
+constexpr int response_accept = -3, response_ok = -5, chooser_open = 0, chooser_save = 1, chooser_select_folder = 2, phase_capture = 1;
 // GtkTextIter is a caller-allocated value of 80 bytes whose fields are private.
 struct GtkTextIter { alignas(16) unsigned char storage[256]; };
 enum GtkOrientation { horizontal = 0, vertical = 1 };
@@ -244,6 +245,8 @@ struct Api {
   X(void *, g_object_ref, (void *)) \
   X(void *, g_object_ref_sink, (void *)) \
   X(void, g_object_unref, (void *)) \
+  X(unsigned, g_idle_add_full, (int, SourceCallback, void *, DestroyNotify)) \
+  X(int, g_source_remove, (unsigned)) \
   X(int, g_main_context_iteration, (GMainContext *, int))
 #define DECLARE_SYMBOL(result, name, arguments) result (*name) arguments = nullptr;
   UI_SYMBOLS(DECLARE_SYMBOL)
@@ -320,7 +323,7 @@ struct Context::Impl : std::enable_shared_from_this<Impl> {
     GtkEventController *shortcuts = nullptr;
     bool menus_changed = false, suspended = false;
   };
-  struct Dialog { std::int64_t window; void *object; bool native; };
+  struct Dialog { std::int64_t window; void *object; bool native; unsigned pending_show = 0; };
   struct SignalData { std::weak_ptr<Impl> context; std::int64_t handle; std::int64_t kind; };
   struct ScrollData { std::weak_ptr<Impl> context; std::int64_t handle; unsigned frames; };
   std::thread::id owner = std::this_thread::get_id();
@@ -544,8 +547,22 @@ struct Context::Impl : std::enable_shared_from_this<Impl> {
     } catch (...) {}
     if (node) node->event_failure = true;
   }
+  // Present at the next GTK dispatch. A chooser dismissed in the same
+  // turn must never start GTK's asynchronous directory enumeration.
+  static int show_chooser(void *raw) noexcept {
+    const auto *data = static_cast<SignalData *>(raw);
+    const auto context = data->context.lock();
+    if (!context) return 0;
+    const auto it = context->dialogs.find(data->handle);
+    if (it == context->dialogs.end()) return 0;
+    it->second.pending_show = 0;
+    if (context->active.load())
+      api().gtk_native_dialog_show(static_cast<GtkNativeDialog *>(it->second.object));
+    return 0; // G_SOURCE_REMOVE
+  }
   static void close_dialog(const Dialog &dialog) noexcept {
     auto &a = api();
+    if (dialog.pending_show) a.g_source_remove(dialog.pending_show);
     if (dialog.native) { a.gtk_native_dialog_destroy(static_cast<GtkNativeDialog *>(dialog.object)); a.g_object_unref(dialog.object); }
     else a.gtk_window_destroy(static_cast<GtkWindow *>(dialog.object));
   }
@@ -570,7 +587,11 @@ struct Context::Impl : std::enable_shared_from_this<Impl> {
       try { if (chosen) path = chosen; } catch (...) {}
       if (chosen) a.g_free(chosen);
       if (file) a.g_object_unref(file);
-      context->finish_dialog(data->handle, !path.empty(), std::move(path));
+      // Compute acceptance before moving the string. Function arguments
+      // may otherwise be evaluated in the opposite order.
+      const bool selected = !path.empty() && path.front() == '/' && valid_text(path);
+      if (!selected) path.clear();
+      context->finish_dialog(data->handle, selected, std::move(path));
     } else context->finish_dialog(data->handle, accepted, {});
   }
   static void clipboard_ready(void *source, GAsyncResult *result, void *raw) noexcept {
@@ -1201,17 +1222,19 @@ Result Context::dialog(std::int64_t window, const std::string &kind, const std::
   if (auto result = impl_->check(); !result) return result;
   auto *node = impl_->find(window); if (!node) return Impl::bad_handle();
   DialogRequest request;
-  if (auto result = check_dialog(kind, title, detail, request); !result) return result;
+  if (auto result = check_dialog(kind, title, detail, request, /*supports_folder=*/true); !result) return result;
   auto &a = api();
   if (node->kind != Kind::window || !a.gtk_widget_get_visible(node->object) ||
       std::any_of(impl_->dialogs.begin(), impl_->dialogs.end(), [&](const auto &item) { return item.second.window == window; }))
     return failure(dialog_window_error);
   const auto handle = fresh_handle(); if (!handle) return failure("handle space exhausted");
   auto *owner = reinterpret_cast<GtkWindow *>(node->object);
-  Impl::Dialog dialog{window, nullptr, request.kind == DialogKind::open || request.kind == DialogKind::save};
+  const bool folder = request.kind == DialogKind::folder;
+  Impl::Dialog dialog{window, nullptr, folder || request.kind == DialogKind::open || request.kind == DialogKind::save};
   if (dialog.native) {
     const bool saving = request.kind == DialogKind::save;
-    dialog.object = a.gtk_file_chooser_native_new(title.c_str(), owner, saving ? chooser_save : chooser_open, nullptr, nullptr);
+    const int action = folder ? chooser_select_folder : saving ? chooser_save : chooser_open;
+    dialog.object = a.gtk_file_chooser_native_new(title.c_str(), owner, action, nullptr, nullptr);
     if (!dialog.object) return failure("GTK could not create the dialog");
     auto *chooser = static_cast<GtkFileChooser *>(dialog.object);
     if (saving && !detail.empty()) a.gtk_file_chooser_set_current_name(chooser, detail.c_str());
@@ -1246,9 +1269,14 @@ Result Context::dialog(std::int64_t window, const std::string &kind, const std::
     impl_->dialogs.emplace(handle, dialog);
     a.g_signal_connect_data(dialog.object, "response", reinterpret_cast<Callback>(&Impl::dialog_response), data.get(), &Impl::destroy_signal, connect_default);
     data.release();
+    if (dialog.native) {
+      auto pending = std::make_unique<Impl::SignalData>(Impl::SignalData{impl_, handle, 7});
+      auto &stored = impl_->dialogs.at(handle);
+      stored.pending_show = a.g_idle_add_full(0, &Impl::show_chooser, pending.release(),
+          [](void *raw) { delete static_cast<Impl::SignalData *>(raw); });
+    }
   } catch (...) { impl_->dialogs.erase(handle); Impl::close_dialog(dialog); return failure("dialog allocation failed"); }
-  if (dialog.native) a.gtk_native_dialog_show(static_cast<GtkNativeDialog *>(dialog.object));
-  else a.gtk_window_present(static_cast<GtkWindow *>(dialog.object));
+  if (!dialog.native) a.gtk_window_present(static_cast<GtkWindow *>(dialog.object));
   return success(handle);
 }
 Result Context::dismiss_dialog(std::int64_t dialog) {
