@@ -29,7 +29,7 @@ Link with the matching hosted runtime. For Unix timestamps use `now()`.
 In test builds, pair `@test` with [`@generate`](docs/design/NIL-0301-generated-tests.md)
 to run a function over bounded integer inputs. `nilcompiler --test-list`
 reports the bounds. `niltest` runs, reduces and replays examples. Use
-[`--test-clock-ms`](docs/design/NIL-0296-test-clock.md) with `--test`
+[`--test-clock-ms`](docs/design/NIL-0302-test-clock.md) with `--test`
 or `--test-list` to fix wall time for one build.
 
 The native backend can emit one freestanding function for x86-64 ELF or
