@@ -124,13 +124,13 @@ struct Shortcut {
   return character_count(text) <= max_hint_characters ? success() : failure("tooltips and placeholders hold at most 1024 characters");
 }
 
-enum class DialogKind { message, confirm, open, save };
+enum class DialogKind { message, confirm, open, save, folder };
 struct DialogRequest {
   DialogKind kind = DialogKind::message;
   std::string title, detail;
   std::vector<std::string> extensions; // For open; empty accepts every file.
 };
-[[maybe_unused]] Result check_dialog(const std::string &kind, const std::string &title, const std::string &detail, DialogRequest &request) {
+[[maybe_unused]] Result check_dialog(const std::string &kind, const std::string &title, const std::string &detail, DialogRequest &request, bool supports_folder = false) {
   if (!valid_text(title) || !valid_text(detail)) return failure(text_error);
   if (character_count(title) + character_count(detail) > max_dialog_characters)
     return failure("dialog text exceeds 16384 Unicode characters");
@@ -157,7 +157,11 @@ struct DialogRequest {
       return static_cast<unsigned char>(c) < 32 || std::string("/\\:*?\"<>|").find(c) != std::string::npos; });
     if (forbidden || detail == "." || detail == ".." || detail.size() > 255)
       return failure("a suggested file name cannot contain a path or characters which some systems forbid");
-  } else return failure("dialog kind must be message, confirm, open, or save");
+  } else if (kind == "folder") {
+    if (!supports_folder) return failure("folder selection is unsupported by this provider");
+    if (!detail.empty()) return failure("folder selection requires empty detail");
+    request.kind = DialogKind::folder;
+  } else return failure("dialog kind must be message, confirm, open, save, or folder");
   return success();
 }
 

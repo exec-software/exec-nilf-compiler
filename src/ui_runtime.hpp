@@ -75,6 +75,7 @@ public:
   // handle. One may be open per window, which must be visible. kind: message
   // and confirm show detail as the text; open takes comma-separated file
   // extensions, or nothing for all files; save takes a suggested file name.
+  // GTK folder takes empty detail and selects a local directory.
   // Event 7 reports the answer. Closing the window discards the dialog.
   Result dialog(std::int64_t window, const std::string &kind, const std::string &title, const std::string &detail);
   // Closes an open dialog as if the user had declined. Event 7 still follows.
