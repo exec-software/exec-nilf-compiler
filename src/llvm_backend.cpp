@@ -8255,7 +8255,8 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           const bool returns_value =
               declared_return != "void" && !declared_return.empty();
           const std::string return_kind =
-              returns_value ? host_kind(declared_return) : std::string{"void"};
+              returns_value ? host_parameter_kind(declared_return)
+                            : std::string{"void"};
           if (return_kind.empty()) {
             std::cerr << "[NativeCodegen] host symbol '" << func_name
                       << "' returns '" << minstr.args[3]
@@ -8336,8 +8337,9 @@ bool NativeCodegen::generateModule(const nil_module &mod) {
           auto *result = impl_->builder->CreateCall(
               host_function_type, host_callee.getCallee(), call_arguments);
           if (returns_value)
-            impl_->pushValue(result, return_kind == "text" ? "text"
-                                                           : return_kind);
+            impl_->pushValue(result, return_kind == "text"      ? "text"
+                                     : return_kind == "pointer" ? declared_return
+                                                                : return_kind);
           break;
         }
 

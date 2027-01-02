@@ -5419,6 +5419,13 @@ public:
             // Tag them as "text" so the VM knows to dereference the pointer.
             if (rt == "text" || rt == "String") {
               ret_type_str = "text";
+            } else if (rt.rfind("ptr<", 0) == 0 && !rt.empty() &&
+                       rt.back() == '>') {
+              // A pointer result is an address the host chose. It fits in a
+              // machine word, so the size test below would flatten it to i64
+              // and the backend would hand back an integer that cannot be
+              // indexed. Keep the declared type, as text already does.
+              ret_type_str = rt;
             } else {
               size_t sz = get_native_size(cg_, rt);
               if (sz == 0) {
