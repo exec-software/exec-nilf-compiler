@@ -336,7 +336,16 @@ ny::ast_decl_ptr binary_reader::decode_decl() {
     }
     if (attributes.empty() || at(opcode::decorated_decl) || at(opcode::nil_import))
       error(wrapper.start, "expected annotations and one ordinary declaration");
+    // An @interop, @intrinsic or @extern routine is defined outside NIL, so the
+    // declaration carries no body. Ny already admits that shape; the binary
+    // reader has to agree, or one program is legal in one frontend and
+    // rejected in another.
+    for (const auto &attribute : attributes)
+      if (attribute.has_name("interop") || attribute.has_name("intrinsic") ||
+          attribute.has_name("extern"))
+        external_body_ = true;
     auto result = decode_decl();
+    external_body_ = false;
     result->annotations = std::move(attributes);
     wrapper.close();
     return result;

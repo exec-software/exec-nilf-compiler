@@ -90,6 +90,9 @@ private:
   std::vector<node_span> nodes_;
   std::size_t pos_ = 0, depth_ = 0, node_count_ = 0, tree_blocks_ = 0;
   bool tracing_ = false;
+  // Set while decoding a declaration whose annotations place its body
+  // outside NIL, so a missing body is accepted as it is in Ny.
+  bool external_body_ = false;
 
   [[noreturn]] void error(std::size_t offset, const std::string &message);
   bool at_end() const { return pos_ == source_.size(); }

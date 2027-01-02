@@ -26,10 +26,14 @@ ny::ast_decl_ptr binary_reader::decode_object(const node &n, bool pub) {
       proofs.push_back(std::move(proof));
       claim.close();
     }
+    const bool external = external_body_;
+    external_body_ = false;
     ny::ast_stmt_ptr body;
     if (abstract || n.op == opcode::trait_decl) {
       if (at(opcode::block) || at(opcode::graph))
         error(pos_, "abstract and trait methods cannot have a body");
+    } else if (external && !at(opcode::block) && !at(opcode::graph)) {
+      // Body supplied by the host; the linker resolves the symbol.
     } else {
       body = decode_function_body(args);
     }
